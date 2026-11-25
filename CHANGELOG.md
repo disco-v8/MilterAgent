@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-25
+
 ### Added
 - Added the spoof-protected `from_has_bidi` and `subject_has_bidi` filter keys for detecting directional controls in MIME-decoded From and Subject before sanitization, with existing compound-condition support.
 
