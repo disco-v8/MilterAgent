@@ -338,6 +338,13 @@ You can test the server by sending emails through a configured Postfix instance 
 
 ## Changelog
 
+### v0.4.0（2026-11-25）BiDi Control Detection for From and Subject
+- Added `from_has_bidi` and `subject_has_bidi` to detect directional controls in MIME-decoded From and Subject before sanitization.
+- Supports existing compound filter conditions and prevents incoming headers from overriding these internal flags.
+
+### v0.3.4（2026-08-19）Additional Header Filter Keys
+- Added `header_reply-to` and `header_message-id` for consistent filtering of Reply-To and Message-ID headers.
+
 ### v0.3.3（2025-10-02）Loopback Address Connection Optimization
 - Optimized loopback address connection handling to avoid unnecessary processing
 - Loopback connections (127.0.0.1, ::1) are now silently dropped without logging or spawning client threads
