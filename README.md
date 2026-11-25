@@ -109,6 +109,15 @@ filter[filter_name] =
     "decode_from:!@(.*\.)?legitimate-domain\.com:REJECT"
 ```
 
+The new reserved filter keys `from_has_bidi` and `subject_has_bidi` are `true` when the respective MIME-decoded From or Subject contains U+202A-U+202E or U+2066-U+2069, detected before sanitization; otherwise they are `false`. Incoming headers cannot override these values. Existing normalization is unchanged. Reject on either flag alone with `"from_has_bidi:^true$:REJECT"` or `"subject_has_bidi:^true$:REJECT"`, or require both flags and an additional condition:
+
+```conf
+filter[phish_reversal_from] =
+    "from_has_bidi:^true$:AND",
+    "subject_has_bidi:^true$:AND",
+    "decode_from:(?i)Amazon:REJECT"
+```
+
 ### Configuration Options
 
 - `Listen`: Server bind address and port

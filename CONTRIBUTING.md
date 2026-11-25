@@ -110,6 +110,8 @@ Each module should have a header comment block like:
 
 ### Automated Testing
 
+The new reserved `from_has_bidi` and `subject_has_bidi` filter keys record directional controls before From/Subject sanitization. `cargo test parse::tests` covers literal and MIME-encoded controls, ordinary/BOM/reversed-spelling and missing-Subject negative cases, spoofed-header protection, and standalone/AND rejection conditions.
+
 ```bash
 # Run all tests
 cargo test

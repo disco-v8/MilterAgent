@@ -109,6 +109,15 @@ filter[フィルター名] =
     "decode_from:!@(.*\.)?正規ドメイン\.com:REJECT"
 ```
 
+内部予約フィルターキー`from_has_bidi`と`subject_has_bidi`を追加しました。MIMEデコード後・制御文字除去前のFrom／SubjectそれぞれにU+202A～U+202EまたはU+2066～U+2069があれば`true`、なければ`false`です。同名の受信ヘッダーでは上書きできず、既存の正規化も維持します。単独の拒否は`"from_has_bidi:^true$:REJECT"`または`"subject_has_bidi:^true$:REJECT"`、両方のフラグと追加条件を要求する場合は次のように記述できます。
+
+```conf
+filter[phish_reversal_from] =
+    "from_has_bidi:^true$:AND",
+    "subject_has_bidi:^true$:AND",
+    "decode_from:(?i)Amazon:REJECT"
+```
+
 ### 設定オプション
 
 - `Listen`: サーバーバインドアドレスとポート

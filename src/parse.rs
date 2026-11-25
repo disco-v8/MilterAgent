@@ -74,14 +74,24 @@ pub fn is_invisible_or_bidi(c: char) -> bool {
     code == 0x034F // Combining grapheme joiner
 }
 
+/// FromとSubjectで共通の方向制御文字（埋め込み・上書き・分離）を検出する。
+fn contains_bidi_controls(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
 /// パース済みメール情報の構造体
 #[derive(Debug, Clone)]
 pub struct ParsedMail {
     pub decode_remote_host: String,
     pub decode_remote_ip: String,
     pub decode_from: String,
+    /// デコード後・不可視文字除去前のFromに、方向制御文字が含まれるか。
+    pub from_has_bidi: bool,
     pub decode_to: String,
     pub decode_subject: String,
+    /// デコード後・不可視文字除去前のSubjectに、方向制御文字が含まれるか。
+    pub subject_has_bidi: bool,
     pub decode_text: String,
     pub decode_html: String,
     pub header_fields: HashMap<String, String>,
@@ -97,7 +107,7 @@ impl ParsedMail {
     /// # 説明
     /// - デコード済み情報（decode_from, decode_to等）を格納
     /// - 生ヘッダー情報（header_fields）をマージ
-    /// - 重複するキーがあれば生ヘッダー情報が優先される
+    /// - 重複するキーがあれば生ヘッダー情報が優先される（内部予約キーfrom_has_bidi、subject_has_bidiを除く）
     pub fn into_hash_map(self) -> HashMap<String, String> {
         let mut map = HashMap::new();
 
@@ -114,6 +124,13 @@ impl ParsedMail {
         map.extend(self.macro_fields);
         // 生ヘッダー情報をマージ（既存のキーがあれば上書き）
         map.extend(self.header_fields);
+
+        // 送信者が同名ヘッダーを追加しても、内部の判定結果を偽装できないよう最後に設定する。
+        map.insert("from_has_bidi".to_string(), self.from_has_bidi.to_string());
+        map.insert(
+            "subject_has_bidi".to_string(),
+            self.subject_has_bidi.to_string(),
+        );
 
         map
     }
@@ -277,6 +294,15 @@ pub fn parse_mail(
             })
             .unwrap_or_else(|| "(なし)".to_string()); // From無し時のデフォルト値
 
+        // MIMEデコード済みの値で検出し、既存の正規化で証拠が消える前に記録する。
+        let from_has_bidi = contains_bidi_controls(&from);
+        if from_has_bidi {
+            crate::printdaytimeln!(
+                LOG_TRACE,
+                "[parser] from_has_bidi=true reason=directional control in decoded From"
+            );
+        }
+
         // From文字列から不可視文字とBiDi制御文字を除去
         let from = remove_invisible_and_bidi_chars(&from);
 
@@ -302,6 +328,15 @@ pub fn parse_mail(
 
         // === 件名（Subject）情報の抽出 ===
         let subject = msg.subject().unwrap_or("(なし)"); // 件名無し時のデフォルト値
+
+        // Fromと同じ検出範囲で、MIMEデコード後・制御文字除去前の状態を記録する。
+        let subject_has_bidi = contains_bidi_controls(subject);
+        if subject_has_bidi {
+            crate::printdaytimeln!(
+                LOG_TRACE,
+                "[parser] subject_has_bidi=true reason=directional control in decoded Subject"
+            );
+        }
 
         // To文字列から不可視文字とBiDi制御文字を除去して、Fromと同じ正規化規則にそろえる
         let to = remove_invisible_and_bidi_chars(&to);
@@ -512,8 +547,10 @@ pub fn parse_mail(
             decode_remote_host: remote_host,
             decode_remote_ip: remote_ip,
             decode_from: from,
+            from_has_bidi,
             decode_to: to,
             decode_subject: subject.to_string(),
+            subject_has_bidi,
             decode_text: all_text,
             decode_html: all_html,
             header_fields: header_fields_for_filter,
@@ -576,5 +613,240 @@ mod tests {
             .expect("the complete RFC 5322 test message must parse");
 
         assert_eq!(parsed_mail.decode_to, "Amazon <recipient@example.com>");
+    }
+
+    fn parse_message_from(from: &str, extra_headers: &[(&str, &str)]) -> ParsedMail {
+        let mut header_fields = HashMap::new();
+        header_fields.insert("From".to_string(), vec![from.to_string()]);
+        header_fields.insert("Subject".to_string(), vec!["subject".to_string()]);
+        for (key, value) in extra_headers {
+            header_fields.insert(key.to_string(), vec![value.to_string()]);
+        }
+
+        parse_mail(&header_fields, b"body", &HashMap::new(), 2)
+            .expect("the complete RFC 5322 test message must parse")
+    }
+
+    #[test]
+    fn detects_bidi_in_decoded_from_before_sanitization() {
+        // 各方向制御文字を検出しつつ、既存のdecode_fromの除去動作を維持する。
+        for control in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            let from = format!("Ama{control}zon <sender@example.com>");
+            let parsed_mail = parse_message_from(&from, &[]);
+
+            assert!(parsed_mail.from_has_bidi, "control={control:?}");
+            assert_eq!(parsed_mail.decode_from, "Amazon <sender@example.com>");
+        }
+
+        // MIMEのQ/Base64エンコードも検出し、BOMや単なる逆綴りは対象にしない。
+        for (from, expected) in [
+            ("Amazon <sender@example.com>", false),
+            ("nozamA <sender@example.com>", false),
+            ("Ama\u{FEFF}zon <sender@example.com>", false),
+            (
+                "=?UTF-8?Q?=E2=80=AEAmazon=E2=80=AC?= <sender@example.com>",
+                true,
+            ),
+            ("=?UTF-8?B?4oCuQW1hem9u4oCs?= <sender@example.com>", true),
+        ] {
+            let parsed_mail = parse_message_from(from, &[]);
+
+            assert_eq!(parsed_mail.from_has_bidi, expected, "from={from:?}");
+            if expected {
+                assert_eq!(parsed_mail.decode_from, "Amazon <sender@example.com>");
+            }
+        }
+    }
+
+    #[test]
+    fn detects_bidi_in_decoded_subject_before_sanitization() {
+        // Fromと同じ9文字を検出し、decode_subjectの正規化は維持する。
+        for control in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            let subject = format!("Ama{control}zon");
+            let parsed_mail = parse_message_from("sender@example.com", &[("Subject", &subject)]);
+
+            assert!(parsed_mail.subject_has_bidi, "control={control:?}");
+            assert!(!parsed_mail.from_has_bidi);
+            assert_eq!(parsed_mail.decode_subject, "Amazon");
+        }
+
+        for (subject, expected) in [
+            ("Amazon", false),
+            ("nozamA", false),
+            ("Ama\u{FEFF}zon", false),
+            ("=?UTF-8?Q?=E2=80=AEAmazon=E2=80=AC?=", true),
+            ("=?UTF-8?B?4oCuQW1hem9u4oCs?=", true),
+        ] {
+            let parsed_mail = parse_message_from("sender@example.com", &[("Subject", subject)]);
+
+            assert_eq!(
+                parsed_mail.subject_has_bidi, expected,
+                "subject={subject:?}"
+            );
+            assert!(!parsed_mail.from_has_bidi);
+            if expected {
+                assert_eq!(parsed_mail.decode_subject, "Amazon");
+            }
+        }
+
+        // 件名無しでも予約キーには明示的なfalseを渡す。
+        let parsed_mail = parse_mail(
+            &HashMap::from([("From".to_string(), vec!["sender@example.com".to_string()])]),
+            b"body",
+            &HashMap::new(),
+            2,
+        )
+        .expect("the message without Subject must parse");
+        assert!(!parsed_mail.subject_has_bidi);
+    }
+
+    #[test]
+    fn protects_bidi_flags_from_spoofed_headers() {
+        // true/falseのどちらでも、大小文字を混在させた受信ヘッダーより内部値を優先する。
+        for (from, spoofed, expected) in [
+            ("Ama\u{202E}zon <sender@example.com>", "false", "true"),
+            ("Amazon <sender@example.com>", "true", "false"),
+        ] {
+            let parsed_mail = parse_message_from(from, &[("FrOm_HaS_BiDi", spoofed)]);
+            let values = parsed_mail.into_hash_map();
+
+            assert_eq!(
+                values.get("from_has_bidi").map(String::as_str),
+                Some(expected)
+            );
+        }
+
+        for (subject, spoofed, expected) in [
+            ("Ama\u{202E}zon", "false", "true"),
+            ("Amazon", "true", "false"),
+        ] {
+            let values = parse_message_from(
+                "sender@example.com",
+                &[("Subject", subject), ("SuBjEcT_HaS_BiDi", spoofed)],
+            )
+            .into_hash_map();
+
+            assert_eq!(
+                values.get("subject_has_bidi").map(String::as_str),
+                Some(expected)
+            );
+            assert_eq!(
+                values.get("from_has_bidi").map(String::as_str),
+                Some("false")
+            );
+        }
+    }
+
+    #[test]
+    fn filters_bidi_with_compound_and_standalone_rules() {
+        // 個別のローカル設定ファイルに依存せず、ANDと最終アクションの組合せを検証する。
+        let mut config = crate::init::load_config(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/etc/MilterAgent.d/filter.conf"
+        ));
+        config.filters = vec![(
+            "phish_reversal_from".to_string(),
+            vec![
+                crate::init::FilterRule {
+                    key: "from_has_bidi".to_string(),
+                    regex: fancy_regex::Regex::new("^true$")
+                        .expect("the flag pattern must compile"),
+                    negate: false,
+                    action: "AND".to_string(),
+                },
+                crate::init::FilterRule {
+                    key: "subject_has_bidi".to_string(),
+                    regex: fancy_regex::Regex::new("^true$")
+                        .expect("the flag pattern must compile"),
+                    negate: false,
+                    action: "AND".to_string(),
+                },
+                crate::init::FilterRule {
+                    key: "decode_subject".to_string(),
+                    regex: fancy_regex::Regex::new("(?i)(コンプライアンス違反)")
+                        .expect("the subject pattern must compile"),
+                    negate: false,
+                    action: "REJECT".to_string(),
+                },
+            ],
+        )];
+
+        // FromとSubjectのBiDi、および正規化後の件名条件がすべて成立した場合だけ拒否する。
+        for (from, subject, spoofed, expected) in [
+            (
+                "Ama\u{202E}zon <sender@example.com>",
+                "コンプライアンス\u{202E}違反",
+                "false",
+                "REJECT",
+            ),
+            (
+                "Ama\u{202E}zon <sender@example.com>",
+                "subject\u{202E}",
+                "false",
+                "NONE",
+            ),
+            (
+                "Ama\u{202E}zon <sender@example.com>",
+                "コンプライアンス違反",
+                "false",
+                "NONE",
+            ),
+            (
+                "Amazon <sender@example.com>",
+                "コンプライアンス\u{202E}違反",
+                "true",
+                "NONE",
+            ),
+        ] {
+            let values = parse_message_from(
+                from,
+                &[
+                    ("Subject", subject),
+                    ("from_has_bidi", spoofed),
+                    ("subject_has_bidi", spoofed),
+                ],
+            )
+            .into_hash_map();
+            let result = crate::filter::filter_check(&values, &config)
+                .expect("filtering must return an action");
+
+            assert_eq!(result.0, expected);
+        }
+
+        // 単独条件でも既存のREJECT処理を利用でき、件名条件には依存しない。
+        config.filters[0].1[0].action = "REJECT".to_string();
+        config.filters[0].1.truncate(1);
+        for (from, expected) in [
+            ("Ama\u{202E}zon <sender@example.com>", "REJECT"),
+            ("Amazon <sender@example.com>", "NONE"),
+        ] {
+            let values = parse_message_from(from, &[]).into_hash_map();
+            let result = crate::filter::filter_check(&values, &config)
+                .expect("filtering must return an action");
+
+            assert_eq!(result.0, expected, "from={from:?}");
+        }
+
+        config.filters[0].1[0].key = "subject_has_bidi".to_string();
+        for (subject, spoofed, expected) in [
+            ("Ama\u{202E}zon", "false", "REJECT"),
+            ("Amazon", "true", "NONE"),
+        ] {
+            let values = parse_message_from(
+                "sender@example.com",
+                &[("Subject", subject), ("subject_has_bidi", spoofed)],
+            )
+            .into_hash_map();
+            let result = crate::filter::filter_check(&values, &config)
+                .expect("filtering must return an action");
+
+            assert_eq!(result.0, expected, "subject={subject:?}");
+        }
     }
 }
