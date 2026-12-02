@@ -26,7 +26,7 @@ MilterAgent is a comprehensive email security solution that implements the Milte
   - Removal of invisible characters, BiDi controls, and combining diacritics
   - Protection against Unicode-based spoofing attacks in all languages
   - NFKC normalization for consistent text processing
-- **Milter Protocol Support**: Full implementation of the Milter protocol for seamless integration
+- **Milter Protocol Support**: Postfix / Milter protocol v6 is the development and validation target; see the integration scope below
 - **Real-time Processing**: Asynchronous Rust implementation for handling thousands of concurrent connections
 - **High-Speed Parallel Filtering**: Multi-threaded filter evaluation with parallel execution for maximum performance
 - **Flexible Configuration**: Modular configuration system with include support
@@ -47,7 +47,7 @@ MilterAgent is a comprehensive email security solution that implements the Milte
 
 - Rust 1.80 or later (with Rust 2024 edition support)
 - Cargo package manager
-- Compatible mail server (Postfix, Sendmail, etc.)
+- Mail server using Milter protocol v6 (Postfix; Sendmail is intended but unverified)
 
 ### Building from Source
 
@@ -152,6 +152,16 @@ systemctl --no-pager status milter_agent
 
 ### Mail Server Integration
 
+| MTA / protocol | Scope |
+|---|---|
+| Postfix / Milter v6 | Formal development and validation target. v0.4.1 passed unit/isolated TCP tests and isolated Postfix 3.8.6 integration. |
+| Sendmail / Milter v6 | Intended for use, but unverified. No Sendmail-specific implementation or test environment is added. |
+| Milter v2–5 | Outside the development and validation scope. |
+
+v0.4.1 keeps the existing OPTNEG calculation: actions are echoed and only NOBODY/NOHDRS are cleared from the offered protocol flags. For actions `0x1ff` and protocol `0x1fffff`, the reply remains `0x1ff` / `0x1fffcf`. Received events follow the negotiated NR flags; MAIL/CONNECT/HELO omissions are not lifted.
+
+Messages excluded by `RemoteIP_Target` or not parsed by mail-parser receive one uninspected ACCEPT, with distinct reasons logged. Successfully parsed empty messages still use the existing filters. WARN headers, Subject prefixes, REJECT reasons, and Spamhaus reporting conditions are preserved.
+
 #### Postfix Integration
 
 Add to `/etc/postfix/main.cf`:
@@ -162,6 +172,8 @@ milter_default_action = accept
 milter_protocol = 6
 ```
 
+`milter_default_action = accept` can hide Milter communication failures. Delivery alone is not proof of correct filtering; validation must inspect negotiation, events, reply counts, and errors. Change a running Postfix configuration only with the operator's approval.
+
 Restart Postfix:
 
 ```bash
@@ -169,6 +181,8 @@ sudo systemctl restart postfix
 ```
 
 #### Sendmail Integration
+
+This example is for intended Milter v6 use and has not been validated with Sendmail.
 
 Add to `/etc/mail/sendmail.mc`:
 
@@ -329,14 +343,37 @@ cargo run
 
 You can test the server by sending emails through a configured Postfix instance or using telnet to send raw SMTP commands.
 
+### Protocol Regression Tests (v0.4.1)
+
+```bash
+cargo fmt --all -- --check
+cargo check --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+```
+
+The tests in [src/client_tests.rs](src/client_tests.rs) run the real handler on ephemeral loopback TCP ports. They cover unchanged OPTNEG replies, each NR flag, empty messages, split/arbitrary BODY bytes, ABORT and repeated messages, REJECT synchronization, macro lifetimes, header permissions/prefixes, and existing compound/BiDi filters. Synthetic Spamhaus requests go only to a private local HTTP server, also verifying that the Milter final reply precedes reporting; no real API credentials are needed.
+
+Parser tests distinguish a zero-byte raw parse failure from the CRLF assembled for an empty Milter message. The failure-result response path is tested separately over TCP, not claimed as a parser failure reproduced through SMTP.
+
+Isolated Postfix 3.8.6 integration passed ten SMTP cases using Docker `--network none`, loopback connections, synthetic mail, local pipe delivery, and `milter_default_action = tempfail`. The tests checked unchanged OPTNEG, ACCEPT/WARN/REJECT/DROP, WARN headers/Subject, empty body/DATA, three BODY chunks with retained bytes, ABORT, and subsequent messages on the same Milter connection. Each completed message had one final reply, seven expected messages were delivered locally, the queue was empty, and Postfix/proxy error checks passed. Existing services were not modified.
+
+Postfix inserts headers into empty SMTP DATA; genuinely header-free/body-free Milter messages are covered by the isolated TCP tests instead. Sendmail and production-environment matching remain unverified.
+
 ### Debug Features
 
 - NUL byte visualization: `\0` bytes are displayed as `<NUL>`
-- Hex dump output for unknown commands
+- Unknown Milter command logging before connection termination
 - Detailed protocol command logging
 - Error handling with descriptive messages
 
 ## Changelog
+
+### v0.4.1 (2026-12-02) Milter v6 Protocol Corrections
+- Preserved OPTNEG/event omissions while fixing NR handling, header permissions, command identification, empty messages, ABORT state, and single final replies.
+- Added uninspected ACCEPT for excluded/unparseable mail and isolated regressions; filter syntax, parallel evaluation, normalization, and Spamhaus conditions remain unchanged.
+- Passed isolated Postfix 3.8.6 integration without changing existing services; see [CHANGELOG.md](CHANGELOG.md).
 
 ### v0.4.0（2026-11-25）BiDi Control Detection for From and Subject
 - Added `from_has_bidi` and `subject_has_bidi` to detect directional controls in MIME-decoded From and Subject before sanitization.

@@ -27,16 +27,23 @@ use super::milter_command::MilterCommand;
 use crate::{
     init::{LOG_DEBUG, LOG_INFO, LOG_TRACE},
     milter::{
-        decode_body, decode_connect, decode_data_macros, decode_header, decode_helo, decode_optneg,
-        send_milter_response,
+        NegotiatedOptions, decode_body, decode_connect, decode_header, decode_helo, decode_macros,
+        decode_optneg, send_continue, send_milter_response,
     },
 }; // Milterコマンド種別定義・判定 // 各Milterコマンドの分解・応答処理
 
 use crate::filter::filter_check;
 use crate::init::Config;
-use crate::parse::parse_mail;
+use crate::parse::{ParsedMail, UninspectedReason, parse_mail};
 use crate::spamhaus::report_to_spamhaus;
-use std::sync::{Arc, RwLock};
+use std::{
+    io,
+    sync::{Arc, RwLock},
+};
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
 
 /// クライアント1接続ごとの非同期処理（Milterプロトコル）
 /// 1. ヘッダ受信 → 2. コマンド判定 → 3. ペイロード受信 → 4. コマンド別処理 → 5. 応答送信
@@ -56,20 +63,15 @@ pub async fn handle_client(
     let config_val = config.read().unwrap().clone(); // 設定をロックしてクローン
     let timeout_duration = std::time::Duration::from_secs(config_val.client_timeout); // タイムアウト値をDuration化
 
-    // BODYコマンド受信後はEOHをBODYEOB扱いにするフラグ
-    let mut is_body_eob = false; // BODY受信後にEOHをBODYEOBとして扱う
-    // DATAコマンドでヘッダブロック開始/終了を判定
-    let mut is_header_block = false; // ヘッダブロック中かどうか
-    // マクロ情報（SMTPセッション情報）
-    let mut macro_fields: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new(); // マクロ格納用
+    // 接続マクロはEOB/ABORTを越えて保持し、メールマクロだけを破棄する。
+    let mut connection_macros = std::collections::HashMap::new();
+    let mut mail_macros = std::collections::HashMap::new();
     // ヘッダ情報（複数値対応）
     let mut header_fields: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new(); // ヘッダ格納用
     // ボディ情報
     let mut body_field = Vec::new(); // ボディ格納用（8bit本文を壊さないよう生バイトで保持）
-    // OPTNEGで交渉したアクションフラグ
-    let mut negotiated_actions = 0u32; // CHGHEADER/ADDHEADER可否の判定に使う
+    let mut negotiated: Option<NegotiatedOptions> = None;
     // メインループ: 切断・エラー・タイムアウト・シャットダウン通知以外は繰り返しコマンド受信・応答
     loop {
         // メインループ: 切断・エラー・タイムアウト・シャットダウン通知以外は繰り返しコマンド受信・応答
@@ -126,28 +128,14 @@ pub async fn handle_client(
         match milter_cmd {
             // コマンド種別ごとに分岐
             Some(cmd) => {
-                // EOHコマンド時はEOH/BODYEOB名で出力、それ以外は通常名
-                if let MilterCommand::Eoh = cmd {
-                    let eoh_str = MilterCommand::Eoh.as_str_eoh(is_body_eob);
-                    crate::printdaytimeln!(
-                        LOG_DEBUG,
-                        "[client] コマンド受信(phase2): {} (0x{:02X}) size={} from {} [is_body_eob={}]",
-                        eoh_str,
-                        command,
-                        size,
-                        peer_addr,
-                        is_body_eob
-                    );
-                } else {
-                    crate::printdaytimeln!(
-                        LOG_DEBUG,
-                        "[client] コマンド受信(phase2): {} (0x{:02X}) size={} from {}",
-                        cmd.as_str(),
-                        command,
-                        size,
-                        peer_addr
-                    );
-                }
+                crate::printdaytimeln!(
+                    LOG_DEBUG,
+                    "[client] コマンド受信(phase2): {} (0x{:02X}) size={} from {}",
+                    cmd.as_str(),
+                    command,
+                    size,
+                    peer_addr
+                );
             }
             None => {
                 // 未定義コマンドは切断
@@ -220,133 +208,190 @@ pub async fn handle_client(
             peer_addr
         ); // 受信サイズ出力
 
-        // --- コマンド別処理: OPTNEG, EOH/BODYEOB, その他 ---
+        // --- 交渉結果に従うコマンド処理 ---
         if let Some(cmd) = milter_cmd {
-            // コマンド種別ごとに処理分岐
-            // PostfixのMilterプロトコルで送られてくる順番に分岐を並び替え
-            // 主要なMilterコマンドごとに分岐し、各処理を実行
             if let MilterCommand::OptNeg = cmd {
-                // OPTNEGコマンド解析処理（ネゴシエーション情報の分解・応答）
-                negotiated_actions = decode_optneg(&mut stream, &payload).await; // ネゴシエーション応答
-            } else if let MilterCommand::Connect = cmd {
-                // CONNECTコマンド時は接続情報の分解＆応答（milter.rsに分離）
-                decode_connect(&mut stream, &payload, &peer_addr).await; // 接続情報応答
-            } else if let MilterCommand::HeLO = cmd {
-                // HELOコマンド時はHELO情報の分解＆応答（milter.rsに分離）
-                decode_helo(&mut stream, &payload, &peer_addr).await; // HELO応答
-            } else if let MilterCommand::Data = cmd {
-                // DATAコマンド時(のマクロ処理)（milter.rsに分離）
-                decode_data_macros(&payload, &mut is_header_block, &mut macro_fields);
-                // マクロ情報処理
-                // DATAコマンドではCONTINUE応答を送信しなくてもよい
-            } else if let MilterCommand::Header = cmd {
-                // SMFIC_HEADER(0x4C)コマンド時、ペイロードをヘッダ配列に格納＆出力（milter.rsに分離）
-                decode_header(&payload, &mut header_fields); // ヘッダ格納
-            // HEADERコマンドではCONTINUE応答を送信しなくてもよい（Postfix互換）
-            } else if let MilterCommand::Body = cmd {
-                // BODYコマンドが来たら以降0x45はBODYEOB扱いにする
-                is_body_eob = true; // BODY受信後はEOHをBODYEOB扱い
-                is_header_block = false; // BODYコマンドでヘッダブロック終了
-                // BODYペイロードをデコード・保存（ヘッダ配列・ボディも渡す）
-                decode_body(&payload, &mut body_field); // ボディ格納
-            // BODYコマンドではCONTINUE応答を送信しなくてもよい
-            } else if let MilterCommand::Eoh = cmd {
-                if is_body_eob {
-                    // パース処理でメール全体をパース・デバッグ出力・構造化
-                    if let Some(parsed_mail) = parse_mail(
+                match decode_optneg(&mut stream, &payload).await {
+                    Ok(options) => negotiated = Some(options),
+                    Err(error) => {
+                        crate::printdaytimeln!(
+                            LOG_INFO,
+                            "[client] 接続終了: {} reason=OPTNEG失敗: {}",
+                            peer_addr,
+                            error
+                        );
+                        return;
+                    }
+                }
+                continue;
+            }
+            let Some(options) = negotiated else {
+                crate::printdaytimeln!(
+                    LOG_INFO,
+                    "[client] 接続終了: {} reason=OPTNEG未成立",
+                    peer_addr
+                );
+                return;
+            };
+            let reply_required = cmd
+                .no_reply_flag()
+                .is_some_and(|flag| options.protocol & flag == 0);
+            let result = match cmd {
+                MilterCommand::Connect => {
+                    decode_connect(&mut stream, &payload, &peer_addr, reply_required).await
+                }
+                MilterCommand::HeLO => {
+                    decode_helo(&mut stream, &payload, &peer_addr, reply_required).await
+                }
+                MilterCommand::Macro => {
+                    // MACROは省略イベントにも届く。MAIL本体で直前の値を消さない。
+                    let fields = if matches!(payload.first(), Some(b'C' | b'H')) {
+                        &mut connection_macros
+                    } else {
+                        &mut mail_macros
+                    };
+                    decode_macros(&payload, fields)
+                }
+                MilterCommand::Header => {
+                    decode_header(&payload, &mut header_fields);
+                    if reply_required {
+                        send_continue(&mut stream).await
+                    } else {
+                        Ok(())
+                    }
+                }
+                MilterCommand::Body => {
+                    decode_body(&payload, &mut body_field);
+                    if reply_required {
+                        send_continue(&mut stream).await
+                    } else {
+                        Ok(())
+                    }
+                }
+                MilterCommand::BodyEob => {
+                    let mut macro_fields = connection_macros.clone();
+                    macro_fields.extend(mail_macros.clone());
+                    let parsed = parse_mail(
                         &header_fields,
                         &body_field,
                         &macro_fields,
                         config_val.remote_ip_target,
-                    ) {
-                        // フィルター用のHashMapに効率的に変換（構造体メソッド使用）
-                        let mail_values = parsed_mail.into_hash_map();
-                        // フィルター判定を実行（並列処理版）
-                        let filter_result = filter_check(&mail_values, &config_val);
-                        let (action, logname) = {
-                            let (a, l) = filter_result.as_ref().unwrap();
-                            (a.to_string(), l.to_string())
-                        };
-                        crate::printdaytimeln!(
-                            LOG_INFO,
-                            "[client] フィルター結果={}({})",
-                            action,
-                            logname
-                        );
-                        let subject = mail_values
-                            .get("header_subject")
-                            .filter(|value| !value.trim().is_empty())
-                            .or_else(|| {
-                                mail_values
-                                    .get("decode_subject")
-                                    .filter(|value| !value.trim().is_empty())
-                            })
-                            .map(String::as_str);
-                        // クライアント(Sendmail/Postfix)への応答処理
-                        send_milter_response(
-                            &mut stream,
-                            &peer_addr,
-                            &config_val,
-                            subject,
-                            negotiated_actions,
-                            filter_result,
-                        )
-                        .await;
-                        // スパム判定され、かつSpamhaus_reportがyesの場合のみ報告
-                        if (action == "WARN" || action == "REJECT")
-                            && config_val.spamhaus_report
-                            && let Some(remote_ip) = mail_values.get("decode_remote_ip")
-                            && let Err(e) = report_to_spamhaus(
-                                remote_ip,
-                                &format!("Spam filtering {} with MilterAgent", logname),
-                                &config_val,
-                            )
-                            .await
-                        {
-                            crate::printdaytimeln!(LOG_INFO, "[client] Spamhaus設定エラー: {}", e);
-                        }
-                    }
-                } else {
-                    // actionは "CONTINUE"（0x06）で応答
-                    crate::printdaytimeln!(
-                        LOG_DEBUG,
-                        "[client] EOHコマンド受信: CONTINUE応答 (0x06) to {}",
-                        peer_addr
                     );
-                    let filter_result = Some(("CONTINUE".to_string(), "continue".to_string()));
-                    // クライアント(Sendmail/Postfix)への応答処理
-                    send_milter_response(
+                    let result = finish_mail(
                         &mut stream,
                         &peer_addr,
                         &config_val,
-                        None,
-                        negotiated_actions,
-                        filter_result,
+                        options.actions,
+                        parsed,
                     )
                     .await;
+                    header_fields.clear();
+                    body_field.clear();
+                    mail_macros.clear();
+                    result
                 }
-                // BODYEOB(=is_body_eob==true)のときのみ、直前のヘッダ情報とボディ情報を出力
-                if is_body_eob {
-                    // BODYEOB時はヘッダ・ボディ・マクロ情報をクリア
-                    macro_fields.clear(); // マクロ初期化
-                    header_fields.clear(); // ヘッダ初期化
-                    body_field.clear(); // ボディ初期化
-                    is_body_eob = false; // BODYEOB→EOH遷移
+                MilterCommand::Abort => {
+                    header_fields.clear();
+                    body_field.clear();
+                    mail_macros.clear();
+                    Ok(())
                 }
-            } else {
-                // その他のコマンドや拡張コマンド時
-                // ペイロードデータを16進表記で出力（デバッグ用）
-                if !payload.is_empty() {
-                    let hexstr = payload
-                        .iter()
-                        .map(|b| format!("{b:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(" "); // 16進ダンプ生成
-                    crate::printdaytimeln!(LOG_DEBUG, "[client] ペイロード: {}", hexstr);
-                    // 16進ダンプ出力
+                MilterCommand::Quit => return,
+                MilterCommand::Mail
+                | MilterCommand::Rcpt
+                | MilterCommand::Data
+                | MilterCommand::Eoh
+                | MilterCommand::Unknown => {
+                    if reply_required {
+                        send_continue(&mut stream).await
+                    } else {
+                        Ok(())
+                    }
                 }
-                // その他の正式なコマンドにはCONTINUE応答を送信しない
+                MilterCommand::OptNeg => unreachable!("OPTNEG handled above"),
+            };
+            if let Err(error) = result {
+                crate::printdaytimeln!(
+                    LOG_INFO,
+                    "[client] 接続終了: {} event={} reason={}",
+                    peer_addr,
+                    cmd.as_str(),
+                    error
+                );
+                return;
             }
         }
     } // メインループ終端
+}
+
+/// 解析できないメールも最終応答を返す。応答成功後だけ既存の報告条件を適用する。
+async fn finish_mail(
+    stream: &mut TcpStream,
+    peer_addr: &str,
+    config: &Config,
+    negotiated_actions: u32,
+    parsed: Result<ParsedMail, UninspectedReason>,
+) -> io::Result<()> {
+    let parsed_mail = match parsed {
+        Ok(mail) => mail,
+        Err(reason) => {
+            crate::printdaytimeln!(
+                LOG_INFO,
+                "[client] 未検査ACCEPT: {} reason={:?}",
+                peer_addr,
+                reason
+            );
+            return send_milter_response(
+                stream,
+                peer_addr,
+                config,
+                None,
+                negotiated_actions,
+                Some(("ACCEPT".to_string(), "uninspected".to_string())),
+            )
+            .await;
+        }
+    };
+    let mail_values = parsed_mail.into_hash_map();
+    let filter_result = filter_check(&mail_values, config);
+    let Some((action, logname)) = filter_result.as_ref() else {
+        crate::printdaytimeln!(LOG_INFO, "[client] 判定失敗: reason=フィルター結果なし");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing filter result",
+        ));
+    };
+    let (action, logname) = (action.clone(), logname.clone());
+    crate::printdaytimeln!(LOG_INFO, "[client] フィルター結果={}({})", action, logname);
+    let subject = mail_values
+        .get("header_subject")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            mail_values
+                .get("decode_subject")
+                .filter(|value| !value.trim().is_empty())
+        })
+        .map(String::as_str);
+    send_milter_response(
+        stream,
+        peer_addr,
+        config,
+        subject,
+        negotiated_actions,
+        filter_result,
+    )
+    .await?;
+    if (action == "WARN" || action == "REJECT")
+        && config.spamhaus_report
+        && let Some(remote_ip) = mail_values.get("decode_remote_ip")
+        && let Err(error) = report_to_spamhaus(
+            remote_ip,
+            &format!("Spam filtering {} with MilterAgent", logname),
+            config,
+        )
+        .await
+    {
+        crate::printdaytimeln!(LOG_INFO, "[client] Spamhaus設定エラー: {}", error);
+    }
+    Ok(())
 }

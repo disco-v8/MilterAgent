@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+- Corrected Milter v6 command identification, including MAIL, MACRO, DATA, EOH, and BODYEOB; empty-body and completely empty messages now reach normal end-of-message evaluation.
+- Preserved existing OPTNEG calculations and event omissions while honoring negotiated no-reply flags and sending the correct CONTINUE response when required.
+- Corrected CHGHDRS (`0x10`) and QUARANTINE (`0x20`) interpretation and prevented header operations without negotiated permission.
+- Removed the extra REJECT response after the final SMTP 550 reply; response write failures now terminate the affected connection instead of continuing out of sync.
+- Discarded aborted/completed message data and message macros while retaining connection macros, including when MAIL is omitted or its macros arrive first.
+- Distinguished out-of-target messages from parser failures and sent one uninspected ACCEPT for either outcome, without adding strict parsing or changing filter semantics.
+
+### Added
+- Reproducible loopback TCP and unit regressions for negotiation, replies, message lifecycle, headers, existing compound/BiDi filters, and Spamhaus reporting conditions using only a local synthetic HTTP endpoint.
+
+### Changed
+- Documented Postfix / Milter v6 as the development and validation target, Sendmail / v6 as intended but unverified, and v2–5 as outside scope.
+- Validated ten SMTP cases against isolated Postfix 3.8.6 with networking disabled and `milter_default_action = tempfail`: unchanged negotiation, delivery/filter actions, WARN headers, empty DATA/body, split BODY bytes, ABORT, and consecutive messages. Wire replies, seven local deliveries, error logs, and an empty queue were checked; existing services were not modified.
+
 ## [0.4.0] - 2026-11-25
 
 ### Added

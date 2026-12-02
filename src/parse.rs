@@ -22,6 +22,13 @@ use std::collections::HashMap;
 
 use crate::init::{LOG_DEBUG, LOG_INFO, LOG_TRACE};
 
+/// 未検査の理由を分類結果と区別し、呼出側が明示的にACCEPTできるようにする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninspectedReason {
+    OutsideTarget,
+    ParseFailure,
+}
+
 /// 不可視文字と制御文字を包括的に除去する関数
 ///
 /// # 引数
@@ -144,8 +151,8 @@ impl ParsedMail {
 /// - `macro_fields`: Milterで受信したマクロ情報（HashMap<String, String>）
 ///
 /// # 戻り値
-/// - Some(ParsedMail): パース成功時の構造化データ
-/// - None: パース失敗時
+/// - Ok(ParsedMail): パース成功時の構造化データ
+/// - Err(UninspectedReason): 検査対象外または解析結果なし
 ///
 /// # 説明
 /// 1. ヘッダ＋ボディを合体してメール全体の生データを構築
@@ -160,7 +167,7 @@ pub fn parse_mail(
     body_field: &[u8],
     macro_fields: &HashMap<String, String>,
     remote_ip_target: u8, // 0=外部のみ(ループバック拒否), 1=内部のみ(ループバックのみ許可), 2=全て許可
-) -> Option<ParsedMail> {
+) -> Result<ParsedMail, UninspectedReason> {
     // ヘッダはASCII主体だが本文は8bitのまま来るため、メール全体は最後まで生バイトで組み立てる。
     let mut mail_bytes = Vec::new(); // メール全体のバイト列構築用バッファ
 
@@ -184,9 +191,19 @@ pub fn parse_mail(
         "[parser] --- BODYEOB時のメール全体、ここまで ---"
     );
 
+    parse_mail_bytes(&mail_bytes, header_fields, macro_fields, remote_ip_target)
+}
+
+// 組み立て・正規化は変えず、パーサーが結果を返さない経路も単独で検証する。
+fn parse_mail_bytes(
+    mail_bytes: &[u8],
+    header_fields: &HashMap<String, Vec<String>>,
+    macro_fields: &HashMap<String, String>,
+    remote_ip_target: u8,
+) -> Result<ParsedMail, UninspectedReason> {
     // mail-parserでメール全体をパース（バイト配列として処理）
     let parser = MessageParser::default(); // パーサーインスタンス生成（デフォルト設定）
-    if let Some(msg) = parser.parse(&mail_bytes) {
+    if let Some(msg) = parser.parse(mail_bytes) {
         // === パース成功時の処理開始 ===
 
         // === マクロ情報から接続情報を抽出 ===
@@ -212,10 +229,7 @@ pub fn parse_mail(
             ("unknown".to_string(), "unknown".to_string())
         };
 
-        // RemoteIP_Target に基づく早期切断の判定
-        // 0: 外部からのメールのみ対象(デフォルト) -> ループバックは即切断
-        // 1: 内部からのメールのみ対象 -> ループバック以外は即切断
-        // 2: 全てのメールを対象 -> 切断しない
+        // 対象外でも接続は切断せず、呼出側が未検査ACCEPTを一度返す。
         let is_loopback =
             remote_ip == "127.0.0.1" || remote_ip == "::1" || remote_ip.starts_with("::ffff:127.");
         match remote_ip_target {
@@ -231,7 +245,7 @@ pub fn parse_mail(
                         "[parser] remote_ip: {} (Loopback)",
                         remote_ip
                     );
-                    return None;
+                    return Err(UninspectedReason::OutsideTarget);
                 }
             }
             1 => {
@@ -246,7 +260,7 @@ pub fn parse_mail(
                         "[parser] remote_ip: {} (Not Loopback)",
                         remote_ip
                     );
-                    return None;
+                    return Err(UninspectedReason::OutsideTarget);
                 }
             }
             2 => {
@@ -265,7 +279,7 @@ pub fn parse_mail(
                         "[parser] remote_ip: {} (Loopback)",
                         remote_ip
                     );
-                    return None;
+                    return Err(UninspectedReason::OutsideTarget);
                 }
             }
         }
@@ -543,7 +557,7 @@ pub fn parse_mail(
         }
 
         // パース結果の構造体を構築して返却
-        return Some(ParsedMail {
+        return Ok(ParsedMail {
             decode_remote_host: remote_host,
             decode_remote_ip: remote_ip,
             decode_from: from,
@@ -558,13 +572,34 @@ pub fn parse_mail(
         });
     }
 
-    // パース失敗時はNoneを返す
-    None // パース失敗：Noneを返却
+    crate::printdaytimeln!(
+        LOG_INFO,
+        "[parser] 未検査: reason=mail-parserが解析結果を返さない ({} bytes)",
+        mail_bytes.len()
+    );
+    Err(UninspectedReason::ParseFailure)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_empty_mail_parser_failure_and_target_exclusion() {
+        let headers = HashMap::new();
+        let macros = HashMap::new();
+        // TCP経路はCRLFを組み立てるので、空メールも既存の解析結果を使う。
+        assert!(parse_mail(&headers, b"", &macros, 2).is_ok());
+        assert!(matches!(
+            parse_mail_bytes(b"", &headers, &macros, 2),
+            Err(UninspectedReason::ParseFailure)
+        ));
+        let macros = HashMap::from([("MACRO_Space".to_string(), "remote [127.0.0.1]".to_string())]);
+        assert!(matches!(
+            parse_mail(&headers, b"", &macros, 0),
+            Err(UninspectedReason::OutsideTarget)
+        ));
+    }
 
     // 本文種別ごとに、任意位置のBOMを除去したフィルター用値を返す。
     fn parse_message_body(content_type: &str, body: &str) -> ParsedMail {

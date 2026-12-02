@@ -15,22 +15,41 @@
 // - ヘッダ・ボディ情報の格納・加工
 // =========================
 
-use std::sync::OnceLock;
+use std::{io, sync::OnceLock};
 
 use tokio::{
     io::AsyncWriteExt, // 非同期I/Oトレイト（write_all等）
     net::TcpStream,    // 非同期TCPストリーム
 };
 
-use crate::init::{Config, LOG_DEBUG, LOG_TRACE};
+use crate::init::{Config, LOG_DEBUG, LOG_INFO, LOG_TRACE};
 
 const MILTER_ACTION_ADD_HEADERS: u32 = 0x0000_0001;
-const MILTER_ACTION_REPLACE_HEADERS: u32 = 0x0000_0020;
+const MILTER_ACTION_REPLACE_HEADERS: u32 = 0x0000_0010;
 const SMFIR_ADDHEADER: u8 = 0x68;
 const SMFIR_CHGHEADER: u8 = 0x6d;
 const SMFIR_REPLYCODE: u8 = 0x79;
 
 static LOCAL_HOSTNAME: OnceLock<String> = OnceLock::new();
+
+/// 実際に返した交渉結果を接続単位で保持する。
+#[derive(Clone, Copy)]
+pub struct NegotiatedOptions {
+    pub actions: u32,
+    pub protocol: u32,
+}
+
+/// 送信失敗を呼出側まで伝え、同期が崩れた接続で次の応答を送らない。
+async fn send_packet(stream: &mut TcpStream, packet: &[u8]) -> io::Result<()> {
+    stream.write_all(packet).await.map_err(|error| {
+        crate::printdaytimeln!(LOG_INFO, "[response] 応答送信失敗: reason={}", error);
+        error
+    })
+}
+
+pub async fn send_continue(stream: &mut TcpStream) -> io::Result<()> {
+    send_packet(stream, &[0, 0, 0, 1, b'c']).await
+}
 
 // X-MilterAgentヘッダーへ載せるホスト名は接続ごとに変わらないため、最初の取得結果をプロセス内で再利用する。
 // 取得に失敗した場合でもヘッダー生成を止めないよう、安全側で unknown-host を返す。
@@ -60,18 +79,21 @@ fn get_local_hostname() -> &'static str {
 /// 2. プロトコルバージョン・アクション・フラグの抽出と詳細ログ出力
 /// 3. アクションフラグの分解・個別機能の確認と出力
 /// 4. プロトコルフラグの分解・省略機能の確認と出力
-/// 5. OPTNEG応答バッファの構築（13バイト構成）
+/// 5. OPTNEG応答バッファの構築（length=13、フレーム全体17バイト）
 /// 6. クライアントへの非同期応答送信とエラーハンドリング
 ///
 /// # 技術詳細
 /// - ペイロード構成: プロトコルバージョン(4)+アクション(4)+フラグ(4)=12バイト
-/// - 応答構成: サイズ(4)+コマンド(1)+バージョン(4)+アクション(4)=13バイト
+/// - 応答構成: サイズ(4)+コマンド(1)+バージョン(4)+アクション(4)+フラグ(4)
 /// - NO_BODY/NO_HDRSフラグ制御: ヘッダ・ボディをMilterで受信するため除去
 ///
 /// # 重要な制約
 /// - 非同期I/O処理のためawait必須（tokio::io::AsyncWriteExt使用）
-/// - ペイロード長不足時はエラーログ出力のみで処理継続
-pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
+/// - 交渉不成立・送信失敗時は呼出側が接続を終了する
+pub async fn decode_optneg(
+    stream: &mut TcpStream,
+    payload: &[u8],
+) -> io::Result<NegotiatedOptions> {
     // Step 1: ペイロード長の検証（プロトコルバージョン+アクション+フラグで最低12バイト必要）
     if payload.len() >= 12 {
         // Step 2: プロトコルバージョン・アクション・フラグの抽出と詳細ログ出力
@@ -94,9 +116,11 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
             (0x00000002, "CHANGE_BODY"),                // 本文変更
             (0x00000004, "ADD_RECIPIENTS"),             // 宛先追加
             (0x00000008, "DELETE_RECIPIENTS"),          // 宛先削除
-            (0x00000010, "QUARANTINE"),                 // 隔離
             (MILTER_ACTION_REPLACE_HEADERS, "REPLACE_HEADERS"), // ヘッダ置換
-            (0x00000040, "CHANGE_REPLY"),               // 応答変更
+            (0x00000020, "QUARANTINE"),                 // 隔離
+            (0x00000040, "CHANGE_FROM"),                // エンベロープ送信元変更
+            (0x00000080, "ADD_RECIPIENTS_PAR"),
+            (0x00000100, "SET_SYMLIST"),
         ];
 
         // 各アクションフラグが立っていれば出力
@@ -115,8 +139,21 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
             (0x00000008, "NO_ENVRCPT"), // ENVRCPT省略
             (0x00000010, "NO_BODY"),    // BODY省略
             (0x00000020, "NO_HDRS"),    // HDRS省略
-            (0x00000040, "NO_UNKNOWN"), // UNKNOWN省略
-            (0x00000080, "NO_DATA"),    // DATA省略
+            (0x00000040, "NO_EOH"),
+            (0x00000080, "NR_HDR"),
+            (0x00000100, "NO_UNKNOWN"),
+            (0x00000200, "NO_DATA"),
+            (0x00000400, "SKIP"),
+            (0x00000800, "RCPT_REJ"),
+            (0x00001000, "NR_CONN"),
+            (0x00002000, "NR_HELO"),
+            (0x00004000, "NR_MAIL"),
+            (0x00008000, "NR_RCPT"),
+            (0x00010000, "NR_DATA"),
+            (0x00020000, "NR_UNKN"),
+            (0x00040000, "NR_EOH"),
+            (0x00080000, "NR_BODY"),
+            (0x00100000, "HDR_LEADSPC"),
         ];
 
         // 各プロトコルフラグが立っていれば出力
@@ -127,8 +164,8 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
             }
         }
 
-        // Step 5: OPTNEG応答バッファの構築（13バイト構成: サイズ4+コマンド1+ペイロード12）
-        let mut resp = Vec::with_capacity(13);
+        // Step 5: length=13、フレーム全体17バイト（サイズ4+コマンド1+ペイロード12）
+        let mut resp = Vec::with_capacity(17);
         resp.extend_from_slice(&13u32.to_be_bytes()); // 応答サイズ（4バイト）
         resp.push(0x4f); // コマンド: SMFIR_OPTNEG（応答コマンド1バイト）
         resp.extend_from_slice(&protocol_ver.to_be_bytes()); // プロトコルバージョン（4バイト）
@@ -142,22 +179,29 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
         resp.extend_from_slice(&resp_protocol_flags.to_be_bytes()); // サポートフラグ（4バイト）
 
         // Step 6: クライアントへの非同期応答送信とエラーハンドリング
-        match stream.write_all(&resp).await {
-            Ok(_) => {
-                crate::printdaytimeln!(LOG_DEBUG, "[parser] SMFIR_OPTNEG応答送信完了: {:?}", resp)
-            } // 送信成功時
-            Err(e) => {
-                crate::printdaytimeln!(LOG_DEBUG, "[parser] SMFIR_OPTNEG応答送信エラー: {}", e)
-            } // 送信失敗時
-        }
-        actions
+        send_packet(stream, &resp).await?;
+        crate::printdaytimeln!(
+            LOG_DEBUG,
+            "[parser] SMFIR_OPTNEG応答: version={} actions=0x{:08X} protocol=0x{:08X}",
+            protocol_ver,
+            actions,
+            resp_protocol_flags
+        );
+        Ok(NegotiatedOptions {
+            actions,
+            protocol: resp_protocol_flags,
+        })
     } else {
         // ペイロード長不足時のエラー出力
-        println!(
-            "[parser] SMFIC_OPTNEGペイロード長不足: {} bytes",
+        crate::printdaytimeln!(
+            LOG_INFO,
+            "[parser] OPTNEG交渉不成立: reason=ペイロード長不足 ({} bytes)",
             payload.len()
         );
-        0
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short OPTNEG payload",
+        ))
     }
 }
 
@@ -170,7 +214,7 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
 ///
 /// # 説明
 /// SMTPプロトコルのCONNECTコマンドで送信された接続情報を処理し、
-/// CONTINUE応答(0x06)をクライアントに送信してメール処理の継続を指示する。
+/// NR_CONNがなければCONTINUE応答(c / 0x63)を返す。
 /// CONNECTはSMTP接続の最初に送信者のホスト情報を通知するコマンド。
 ///
 /// # 処理フロー
@@ -180,39 +224,34 @@ pub async fn decode_optneg(stream: &mut TcpStream, payload: &[u8]) -> u32 {
 /// 4. クライアントへの非同期応答送信とエラーハンドリング
 ///
 /// # 技術詳細
-/// - CONTINUE応答（0x06）: 次のMilterコマンド待機を指示
+/// - CONTINUE応答（0x63）: 次のMilterコマンド待機を指示
 /// - String::from_utf8_lossy(): 無効UTF-8バイトは置換文字で安全に変換
 /// - 応答サイズは固定1バイト（コマンドのみのため）
 ///
 /// # 重要な制約
 /// - 非同期I/O処理のためawait必須（tokio::io::AsyncWriteExt使用）
-/// - エラー時は詳細ログ出力するが処理は継続（メール処理中断回避）
-pub async fn decode_connect(stream: &mut tokio::net::TcpStream, payload: &[u8], peer_addr: &str) {
+/// - 送信失敗は呼出側へ伝え、接続処理を終了する
+pub async fn decode_connect(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    peer_addr: &str,
+    reply_required: bool,
+) -> io::Result<()> {
     // Step 1: ペイロードをUTF-8文字列に変換して接続情報を抽出
     let connect_str = String::from_utf8_lossy(payload); // ペイロードをUTF-8文字列化（無効バイト→置換文字）
 
     // Step 2: 接続情報をログ出力（デバッグ・監査用）
     crate::printdaytimeln!(LOG_DEBUG, "[parser] 接続情報: {}", connect_str); // 接続情報をJSTタイムスタンプ付きで出力
 
-    // Step 3: CONTINUE応答バッファの構築（Milterプロトコル形式）
-    let resp_size: u32 = 1; // 応答サイズ（コマンドのみ1バイト）
-    let resp_cmd: u8 = 0x06; // CONTINUEコマンド（処理継続指示）
-    let mut resp = Vec::with_capacity(5); // 応答バッファ（5バイト: サイズ4+コマンド1）
-    resp.extend_from_slice(&resp_size.to_be_bytes()); // ビッグエンディアンでサイズ（4バイト）
-    resp.push(resp_cmd); // 応答コマンド（1バイト）
-
-    // Step 4: クライアントへの非同期応答送信とエラーハンドリング
-    if let Err(e) = stream.write_all(&resp).await {
-        crate::printdaytimeln!(LOG_DEBUG, "[parser] 応答送信エラー: {}: {}", peer_addr, e);
-    // 送信失敗時はエラーログ
-    } else {
+    if reply_required {
+        send_continue(stream).await?;
         crate::printdaytimeln!(
             LOG_DEBUG,
-            "[parser] 応答送信(connect): CONTINUE (0x06) to {}",
+            "[parser] 応答送信(connect): CONTINUE (0x63) to {}",
             peer_addr
         );
-        // 送信成功時は詳細ログ（応答コードとクライアントアドレス）
     }
+    Ok(())
 }
 
 /// HELOコマンドのデコード・応答送信処理
@@ -224,7 +263,7 @@ pub async fn decode_connect(stream: &mut tokio::net::TcpStream, payload: &[u8], 
 ///
 /// # 説明
 /// SMTPプロトコルのHELOコマンドで送信されたドメイン名情報を処理し、
-/// CONTINUE応答(0x06)をクライアントに送信してメール処理の継続を指示する。
+/// NR_HELOがなければCONTINUE応答(c / 0x63)を返す。
 /// HELOはSMTP接続の初期段階で送信者のドメイン名を通知するコマンド。
 ///
 /// # 処理フロー
@@ -234,104 +273,107 @@ pub async fn decode_connect(stream: &mut tokio::net::TcpStream, payload: &[u8], 
 /// 4. クライアントへの非同期応答送信とエラーハンドリング
 ///
 /// # 技術詳細
-/// - CONTINUE応答（0x06）: 次のMilterコマンド待機を指示
+/// - CONTINUE応答（0x63）: 次のMilterコマンド待機を指示
 /// - String::from_utf8_lossy(): 無効UTF-8バイトは置換文字で安全に変換
 /// - 応答サイズは固定1バイト（コマンドのみのため）
 ///
 /// # 重要な制約
 /// - 非同期I/O処理のためawait必須（tokio::io::AsyncWriteExt使用）
-/// - エラー時は詳細ログ出力するが処理は継続（メール処理中断回避）
-pub async fn decode_helo(stream: &mut tokio::net::TcpStream, payload: &[u8], peer_addr: &str) {
+/// - 送信失敗は呼出側へ伝え、接続処理を終了する
+pub async fn decode_helo(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    peer_addr: &str,
+    reply_required: bool,
+) -> io::Result<()> {
     // Step 1: ペイロードをUTF-8文字列に変換してHELOドメイン名を抽出
     let helo_str = String::from_utf8_lossy(payload); // ペイロードをUTF-8文字列化（無効バイト→置換文字）
 
     // Step 2: HELOドメイン名をログ出力（デバッグ・監査用）
     crate::printdaytimeln!(LOG_DEBUG, "[parser] HELO: {}", helo_str); // HELOドメイン名をJSTタイムスタンプ付きで出力
 
-    // Step 3: CONTINUE応答バッファの構築（Milterプロトコル形式）
-    let resp_size: u32 = 1; // 応答サイズ（コマンドのみ1バイト）
-    let resp_cmd: u8 = 0x06; // CONTINUEコマンド（処理継続指示）
-    let mut resp = Vec::with_capacity(5); // 応答バッファ（5バイト: サイズ4+コマンド1）
-    resp.extend_from_slice(&resp_size.to_be_bytes()); // ビッグエンディアンでサイズ（4バイト）
-    resp.push(resp_cmd); // 応答コマンド（1バイト）
-
-    // Step 4: クライアントへの非同期応答送信とエラーハンドリング
-    if let Err(e) = stream.write_all(&resp).await {
-        crate::printdaytimeln!(LOG_DEBUG, "[parser] 応答送信エラー: {}: {}", peer_addr, e);
-    // 送信失敗時はエラーログ
-    } else {
+    if reply_required {
+        send_continue(stream).await?;
         crate::printdaytimeln!(
             LOG_DEBUG,
-            "[parser] 応答送信(helo): CONTINUE (0x06) to {}",
+            "[parser] 応答送信(helo): CONTINUE (0x63) to {}",
             peer_addr
         );
-        // 送信成功時は詳細ログ（応答コードとクライアントアドレス）
     }
+    Ok(())
 }
 
-/// DATAコマンドのマクロペイロードを分解・出力する
+/// MACRO(D)のペイロードを分解する。DATA(T)本体と区別し、返信しない。
 ///
 /// # 引数
-/// - `payload`: DATAコマンドのペイロード（0x00区切りのマクロ名・値バイト列）
-/// - `is_header_block`: ヘッダブロック判定フラグ（SOHマクロ検出時にtrueに設定）
+/// - `payload`: フェーズ1バイトとNUL区切りの名前・値
 /// - `macro_fields`: マクロ情報を格納するHashMap（SMTPセッション情報保存用）
 ///
 /// # 説明
-/// Milterプロトコルで受信したDATAコマンドのマクロペイロードを解析し、
-/// 各フェーズ（DATA/CONNECT/HELO/SOH等）のマクロ名・値を出力し、macro_fieldsに格納する。
+/// Milterプロトコルで受信したMACROコマンドのペイロードを解析し、
+/// 各フェーズのマクロ名・値を出力し、macro_fieldsに格納する。
 /// 先頭バイトでマクロ種別を判定し、拡張マクロ（{name}形式）にも対応。
 ///
 /// # 処理フロー
-/// 1. ペイロードを0x00区切りで分割してマクロ要素を抽出
-/// 2. 先頭バイトからマクロフェーズ（DATA/SOH等）を判定
-/// 3. SOHマクロ検出時はヘッダブロックフラグを設定
+/// 1. 先頭バイトをフェーズとして分離
+/// 2. 残りをNUL区切りの名前・値のペアとして抽出
 /// 4. 先頭マクロ名・値の抽出と出力・格納
 /// 5. 残りマクロの順次処理（名前・値のペア単位）
 ///
 /// # 技術詳細
 /// - MilterMacroEnum: 標準マクロ（i, j, {auth_author}等）とベンダー拡張マクロに対応
 /// - 拡張マクロ形式: {name}で囲まれた独自マクロ名の解析
-/// - SOHマクロ: Start of Headers（ヘッダ開始）を示すフェーズマーカー
 ///
 /// # 重要な制約
-/// - ペイロード空の場合は早期リターン（マクロなし）
+/// - 不完全な名前・値の組はログを残し、呼出側が接続を終了する
 /// - 不正な拡張マクロは"Unknown"として処理継続
 /// - インデックス範囲外アクセス防止（bounds check実施）
 ///
 /// 【この関数で使う主なクレート】
 /// - crate::milter_command::MilterMacro: マクロ種別enum（Postfix/Sendmail互換）
 /// - std: バイトスライス分割・文字列変換
-pub fn decode_data_macros(
+pub fn decode_macros(
     payload: &[u8],
-    is_header_block: &mut bool,
     macro_fields: &mut std::collections::HashMap<String, String>,
-) {
+) -> io::Result<()> {
     use crate::milter_command::MilterMacro;
 
-    // Step 1: ペイロードを0x00区切りで分割してマクロ要素を抽出
-    let parts: Vec<&[u8]> = payload
-        .split(|b| *b == 0x00) // NULバイト区切りで分割
-        .filter(|s| !s.is_empty()) // 空要素を除外
-        .collect(); // Vec<&[u8]>として収集
-
-    if parts.is_empty() {
-        // マクロ無しの場合は早期リターン
-        return;
+    let Some((&phase_macro_val, fields)) = payload.split_first() else {
+        crate::printdaytimeln!(LOG_INFO, "[parser] MACRO解析失敗: reason=フェーズなし");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing macro phase",
+        ));
+    };
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let Some(fields) = fields.strip_suffix(&[0]) else {
+        crate::printdaytimeln!(LOG_INFO, "[parser] MACRO解析失敗: reason=NUL終端なし");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated macros",
+        ));
+    };
+    // 空の値も保持し、次のマクロ名を値と誤認しない。
+    let parts: Vec<&[u8]> = fields.split(|b| *b == 0).collect();
+    if parts.len() % 2 != 0 || parts.chunks_exact(2).any(|pair| pair[0].is_empty()) {
+        crate::printdaytimeln!(
+            LOG_INFO,
+            "[parser] MACRO解析失敗: reason=名前と値の組が不完全"
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid macro pairs",
+        ));
     }
 
-    // Step 2: 先頭バイトからマクロフェーズ（DATA/CONNECT/HELO/SOH等）を判定
-    let phase_macro_val = parts[0].first().copied().unwrap_or(0); // 先頭バイトを取得
     let phase_macro = MilterMacro::from_u8(phase_macro_val); // マクロenumに変換
     let phase_macro_str = phase_macro.as_str().to_string(); // 文字列表現を取得
 
-    // Step 3: SOHマクロ検出時はヘッダブロックフラグを設定
-    if phase_macro == MilterMacro::Soh {
-        *is_header_block = true; // ヘッダブロック開始を通知
-    }
-
     // Step 4: 先頭マクロ名・値の抽出と出力
-    if parts[0].len() > 1 && parts.len() > 1 {
-        let macro_name_bytes = &parts[0][1..]; // 先頭マクロ名（2バイト目以降）
+    if parts.len() > 1 {
+        let macro_name_bytes = parts[0];
         let macro_val_bytes = parts[1]; // 先頭マクロ値
 
         // 拡張マクロ（{name}形式）と標準マクロの判定・解析
@@ -398,6 +440,7 @@ pub fn decode_data_macros(
         macro_fields.insert(macro_name.clone(), macro_val.clone());
         idx += 2; // 次のマクロペア（名前・値）へ移動
     }
+    Ok(())
 }
 
 /// HEADERコマンドのデコード・格納処理
@@ -479,11 +522,10 @@ pub fn decode_body(payload: &[u8], body_field: &mut Vec<u8>) {
 ///
 /// # 引数
 /// - `stream`: クライアントTCPストリーム
-/// - `is_body_eob`: trueならBODYEOBとしてACCEPT応答（0x61）、falseならEOHとしてCONTINUE応答（0x06）
 /// - `peer_addr`: クライアントアドレス
 ///
 /// # 説明
-/// EOH/BODYEOBコマンドを判定し、適切な応答（ACCEPT/CONTINUE）をクライアントに送信する。
+/// BODYEOBの最終応答を一度だけ送信する。途中イベントはsend_continue()を使う。
 pub async fn send_milter_response(
     stream: &mut TcpStream,
     peer_addr: &str,
@@ -491,7 +533,7 @@ pub async fn send_milter_response(
     subject: Option<&str>,
     negotiated_actions: u32,
     filter_result: Option<(String, String)>,
-) {
+) -> io::Result<()> {
     let can_add_header = negotiated_actions & MILTER_ACTION_ADD_HEADERS != 0;
     let can_replace_header = negotiated_actions & MILTER_ACTION_REPLACE_HEADERS != 0;
 
@@ -508,8 +550,8 @@ pub async fn send_milter_response(
                 subject,
                 can_replace_header,
             )
-            .await;
-            send_warn_header_if_supported(stream, peer_addr, logname, can_add_header).await;
+            .await?;
+            send_warn_header_if_supported(stream, peer_addr, logname, can_add_header).await?;
             (0x61u8, 1u32) // ACCEPT応答 (0x61)
         }
         Some((action, logname)) if action == "REJECT" => {
@@ -521,9 +563,9 @@ pub async fn send_milter_response(
                 subject,
                 can_replace_header,
             )
-            .await;
-            send_reject_reply(stream, peer_addr, logname).await;
-            (0x72u8, 1u32) // REJECT応答 (0x72)
+            .await?;
+            // REPLYCODE自体が最終応答なので、後続のrは送信しない。
+            return send_reject_reply(stream, peer_addr, logname).await;
         }
         Some((action, _)) if action == "DROP" => {
             // DISCARD応答（0x64）
@@ -539,17 +581,21 @@ pub async fn send_milter_response(
             */
             (0x64u8, 1u32) // DISCARD応答 (0x64)
         }
-        _ => (0x66u8, 1u32), // デフォルトはCONTINUE(0x66)応答
+        _ => {
+            crate::printdaytimeln!(LOG_INFO, "[response] 最終応答不能: reason=不正な判定結果");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid filter result",
+            ));
+        }
     };
 
     let mut resp = Vec::with_capacity(5); // 応答バッファ（5バイト: サイズ4+コマンド1）
     resp.extend_from_slice(&resp_size.to_be_bytes()); // サイズ（4バイト）
     resp.push(resp_cmd); // コマンド（1バイト）
     // クライアントに応答を送信（非同期）
-    if let Err(e) = stream.write_all(&resp).await {
-        crate::printdaytimeln!(LOG_DEBUG, "[response] 応答送信エラー: {}: {}", peer_addr, e);
-    // 送信失敗時はエラーログ
-    } else if let Some((action, logname)) = filter_result.as_ref() {
+    send_packet(stream, &resp).await?;
+    if let Some((action, logname)) = filter_result.as_ref() {
         crate::printdaytimeln!(
             LOG_DEBUG,
             "[response] 応答送信: (0x{:02X}) to {} | action={} logname={}",
@@ -566,6 +612,7 @@ pub async fn send_milter_response(
             peer_addr
         );
     }
+    Ok(())
 }
 
 // WARN/REJECTごとの設定と実際の判定結果を付き合わせ、今回使うべきプレフィックスだけを返す。
@@ -591,14 +638,14 @@ async fn send_subject_prefix_if_needed(
     action: &str,
     subject: Option<&str>,
     can_replace_header: bool,
-) {
+) -> io::Result<()> {
     let Some(prefix) = select_subject_prefix(config, action) else {
         crate::printdaytimeln!(
             LOG_DEBUG,
             "[response] CHGHEADER送信なし: action={} はAdd_Subject_Prefix対象外",
             action
         );
-        return;
+        return Ok(());
     };
 
     if !can_replace_header {
@@ -607,7 +654,7 @@ async fn send_subject_prefix_if_needed(
             "[response] CHGHEADER送信なし: REPLACE_HEADERS未交渉のため action={} を既存動作で継続",
             action
         );
-        return;
+        return Ok(());
     }
 
     let Some(subject) = subject
@@ -619,7 +666,7 @@ async fn send_subject_prefix_if_needed(
             "[response] CHGHEADER送信なし: Subject未取得のため action={} を既存動作で継続",
             action
         );
-        return;
+        return Ok(());
     };
 
     if subject.starts_with(prefix) {
@@ -628,28 +675,21 @@ async fn send_subject_prefix_if_needed(
             "[response] CHGHEADER送信なし: action={} Subjectに同一プレフィックスが既に付与済み",
             action
         );
-        return;
+        return Ok(());
     }
 
     // CHGHEADERで渡す値はヘッダ名のコロン直後にそのまま連結されるため、
     // 表示上もRFC上も自然な `Subject: ...` にするため先頭の空白を明示的に付ける。
     let rewritten_subject = format!(" {prefix}{subject}");
     let reply_packet = build_change_header_packet("Subject", 1, &rewritten_subject);
-    if let Err(e) = stream.write_all(&reply_packet).await {
-        crate::printdaytimeln!(
-            LOG_DEBUG,
-            "[response] CHGHEADER送信エラー: {}: {}",
-            peer_addr,
-            e
-        );
-    } else {
-        crate::printdaytimeln!(
-            LOG_DEBUG,
-            "[response] CHGHEADER送信: Subject先頭へプレフィックス付与 action={} subject='{}'",
-            action,
-            rewritten_subject
-        );
-    }
+    send_packet(stream, &reply_packet).await?;
+    crate::printdaytimeln!(
+        LOG_DEBUG,
+        "[response] CHGHEADER送信: Subject先頭へプレフィックス付与 action={} to {}",
+        action,
+        peer_addr
+    );
+    Ok(())
 }
 
 // CHGHEADERへ渡す値は1行ヘッダー前提なので、折り返し改行や制御文字を残すと後続ヘッダー境界を壊し得る。
@@ -698,13 +738,13 @@ async fn send_warn_header_if_supported(
     peer_addr: &str,
     logname: &str,
     can_add_header: bool,
-) {
+) -> io::Result<()> {
     if !can_add_header {
         crate::printdaytimeln!(
             LOG_DEBUG,
             "[response] ADDHEADER送信なし: ADD_HEADERS未交渉のためWARNヘッダー追加をスキップ"
         );
-        return;
+        return Ok(());
     }
 
     let local_hostname = get_local_hostname();
@@ -712,31 +752,25 @@ async fn send_warn_header_if_supported(
         SMFIR_ADDHEADER,
         &format!("X-MilterAgent\0 Warning: '{logname}' by MilterAgent on {local_hostname}"),
     );
-    if let Err(e) = stream.write_all(&reply_packet).await {
-        crate::printdaytimeln!(
-            LOG_DEBUG,
-            "[response] ADDHEADER送信エラー: {}: {}",
-            peer_addr,
-            e
-        );
-    }
+    send_packet(stream, &reply_packet).await?;
+    crate::printdaytimeln!(LOG_DEBUG, "[response] ADDHEADER送信 to {}", peer_addr);
+    Ok(())
 }
 
 // REJECT時の応答コード変更は既存動作を維持する。
-// Subject変更の成否にかかわらず最後に拒否理由を返すため、ここは独立したヘルパーに切り出す。
-async fn send_reject_reply(stream: &mut TcpStream, peer_addr: &str, logname: &str) {
+// Subject変更が送信された場合も、このyだけで最終応答を完了する。
+async fn send_reject_reply(
+    stream: &mut TcpStream,
+    peer_addr: &str,
+    logname: &str,
+) -> io::Result<()> {
     let reply_packet = build_response_packet(
         SMFIR_REPLYCODE,
         &format!("550 5.7.1 Rejected: '{logname}' by MilterAgent"),
     );
-    if let Err(e) = stream.write_all(&reply_packet).await {
-        crate::printdaytimeln!(
-            LOG_DEBUG,
-            "[response] REPLYCODE送信エラー: {}: {}",
-            peer_addr,
-            e
-        );
-    }
+    send_packet(stream, &reply_packet).await?;
+    crate::printdaytimeln!(LOG_DEBUG, "[response] REPLYCODE送信 to {}", peer_addr);
+    Ok(())
 }
 
 fn build_response_packet(response_code: u8, response_message: &str) -> Vec<u8> {

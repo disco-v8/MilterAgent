@@ -26,7 +26,7 @@ MilterAgentは、リアルタイムメールフィルタリングのためのMil
   - 不可視文字、BiDi制御文字、結合記号の除去
   - あらゆる言語でのUnicodeベースのなりすまし攻撃から保護
   - 一貫したテキスト処理のためのNFKC正規化
-- **Milterプロトコルサポート**: シームレスな統合のための完全なMilterプロトコル実装
+- **Milterプロトコルサポート**: Postfix / Milter protocol Ver.6を開発・検証対象とします。対応範囲は統合手順を参照してください
 - **リアルタイム処理**: 数千の同時接続を処理する非同期Rust実装
 - **高速並列フィルタリング**: マルチスレッド処理によるフィルター評価の並列実行で高速処理を実現
 - **柔軟な設定**: includeサポートを備えたモジュラー設定システム
@@ -47,7 +47,7 @@ MilterAgentは、リアルタイムメールフィルタリングのためのMil
 
 - Rust 1.80以降（Rust 2024 editionサポート付き）
 - Cargoパッケージマネージャー
-- 対応メールサーバー（Postfix、Sendmailなど）
+- Milter protocol Ver.6を利用するメールサーバー（Postfix。Sendmailは利用想定ですが未検証）
 
 ### ソースからのビルド
 
@@ -152,6 +152,16 @@ systemctl --no-pager status milter_agent
 
 ### メールサーバー統合
 
+| MTA・プロトコル | 対応範囲 |
+|---|---|
+| Postfix / Milter Ver.6 | 正式な開発・検証対象。Ver.0.4.1は単体・隔離TCP試験および隔離Postfix 3.8.6統合試験に合格しました。 |
+| Sendmail / Milter Ver.6 | 利用対象として想定しますが動作未検証です。専用実装・検証環境は追加しません。 |
+| Milter Ver.2〜5 | 開発・検証対象外です。 |
+
+Ver.0.4.1は現行OPTNEG方式を維持します。提示アクションをそのまま返し、プロトコルフラグからNOBODY/NOHDRSだけを解除します。提示値がactions=`0x1ff`、protocol=`0x1fffff`なら応答は従来どおり`0x1ff` / `0x1fffcf`です。受信イベントには交渉済みNRを適用し、MAIL・CONNECT・HELOなどの省略を解除しません。
+
+`RemoteIP_Target`による検査対象外とmail-parserが解析結果を返さない場合は、理由を区別して記録し、未検査としてACCEPTを一度返します。正常に解析できた空メールは既存フィルターで評価します。WARNヘッダー、Subjectプレフィックス、REJECT理由、Spamhaus報告条件は維持します。
+
 #### Postfix統合
 
 `/etc/postfix/main.cf`に追加：
@@ -162,6 +172,8 @@ milter_default_action = accept
 milter_protocol = 6
 ```
 
+`milter_default_action = accept`ではMilter通信障害でも配送され得ます。配送成功だけで正常判定せず、交渉値・イベント・応答回数・エラーも確認してください。稼働中のPostfixの設定変更は運用者の承認を得て実施してください。
+
 Postfixを再起動：
 
 ```bash
@@ -169,6 +181,8 @@ sudo systemctl restart postfix
 ```
 
 #### Sendmail統合
+
+以下はMilter Ver.6での利用を想定した例であり、Sendmailでの動作確認は行っていません。
 
 `/etc/mail/sendmail.mc`に追加：
 
@@ -251,6 +265,24 @@ decode_html:https?://(?!.*\.(a\.com|b\.com|c\.com)\b).+:AND
 decode_html:https?://(?!.*\.(d\.com|e\.com)\b).+:REJECT
 ```
 
+## 開発・プロトコル回帰試験（Ver.0.4.1）
+
+```bash
+cargo fmt --all -- --check
+cargo check --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+```
+
+[src/client_tests.rs](src/client_tests.rs)は実際の接続処理をループバックの動的TCPポートで実行します。OPTNEG応答維持、各NR、空メール、分割・任意バイトのBODY、ABORT・連続メール、REJECT応答同期、マクロ寿命、ヘッダー権限・プレフィックス、既存の複合条件・BiDi判定を検証します。Spamhaus報告条件は合成データと専用ローカルHTTPサーバーだけを使用し、最終応答が報告より先であることも確認します。実APIキーは不要です。
+
+解析試験では、ゼロバイトの直接解析失敗と、空Milterメールに組み立てられるCRLFを区別します。解析失敗結果に対する応答経路は別途TCPで検証し、SMTP入力で解析失敗を再現できたとは記載しません。
+
+Docker `--network none`、ループバック接続、合成メール、ローカルpipe配送、`milter_default_action = tempfail`による隔離Postfix 3.8.6統合試験で、SMTPの10ケースに合格しました。OPTNEG応答維持、ACCEPT/WARN/REJECT/DROP、WARNヘッダー・Subject、空本文・空SMTP DATA、バイト列を保持した3分割BODY、ABORT、同じMilter接続での次メールを検証しました。完了メールごとの最終応答は1回、期待するローカル配送は7通、残留キューは空で、Postfix・通信プロキシのエラー検査も合格しました。既存サービスは変更していません。
+
+空SMTP DATAにはPostfixがヘッダーを追加するため、ヘッダー・本文とも空のMilterメールは隔離TCP試験で検証しています。Sendmailと実運用環境との照合は未検証です。
+
 ## 依存関係
 
 - [tokio](https://tokio.rs/): 非同期ランタイム
@@ -262,6 +294,11 @@ decode_html:https?://(?!.*\.(d\.com|e\.com)\b).+:REJECT
 - [serde](https://crates.io/crates/serde): シリアライゼーションフレームワーク
 
 ## 変更履歴
+
+### v0.4.1（2026-12-02）Milter Ver.6プロトコル不具合修正
+- OPTNEG・イベント省略を維持し、NR制御、ヘッダー権限、コマンド識別、空メール、ABORT状態、最終応答の重複を修正。
+- 対象外・解析失敗の未検査ACCEPTと隔離回帰試験を追加。フィルター構文・並列評価・正規化・Spamhaus報告条件は維持。
+- 既存サービスを変更せず、隔離Postfix 3.8.6統合試験に合格しました。詳細は[CHANGELOG.md](CHANGELOG.md)を参照してください。
 
 ### v0.4.0（2026-11-25）FromとSubjectのBiDi制御文字判定
 - MIMEデコード後・制御文字除去前のFromとSubjectを判定する`from_has_bidi`と`subject_has_bidi`を追加。

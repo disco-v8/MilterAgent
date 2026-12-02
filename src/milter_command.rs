@@ -21,8 +21,8 @@ pub enum MilterMacro {
     Mail = 0x4d,    // MAIL FROM時マクロ（M）
     Rcpt = 0x52,    // RCPT TO時マクロ（R）
     Eob = 0x45,     // 本文終了時マクロ（EOB, E）
-    Data = 0x44,    // DATAコマンド時マクロ（D）
-    Soh = 0x54,     // ヘッダスタート時マクロ（T）
+    Data = 0x54,    // DATAコマンド時マクロ（T）
+    Eoh = 0x4e,     // ヘッダ終了時マクロ（N）
     Header = 0x4c,  // ヘッダ受信時マクロ（L）
     Body = 0x42,    // 本文受信時マクロ（B）
     Quit = 0x51,    // セッション終了時マクロ（Q）
@@ -49,8 +49,8 @@ impl MilterMacro {
             b'M' => MilterMacro::Mail,
             b'R' => MilterMacro::Rcpt,
             b'E' => MilterMacro::Eob,
-            b'D' => MilterMacro::Data,
-            b'T' => MilterMacro::Soh,
+            b'T' => MilterMacro::Data,
+            b'N' => MilterMacro::Eoh,
             b'L' => MilterMacro::Header,
             b'B' => MilterMacro::Body,
             b'Q' => MilterMacro::Quit,
@@ -76,7 +76,7 @@ impl MilterMacro {
             MilterMacro::Rcpt => "MACRO_Rcpt",
             MilterMacro::Eob => "MACRO_Eob",
             MilterMacro::Data => "MACRO_Data",
-            MilterMacro::Soh => "MACRO_Soh",
+            MilterMacro::Eoh => "MACRO_Eoh",
             MilterMacro::Header => "MACRO_Header",
             MilterMacro::Body => "MACRO_Body",
             MilterMacro::Quit => "MACRO_Quit",
@@ -95,40 +95,40 @@ impl MilterMacro {
 }
 
 // =========================
-// Milterコマンド定義（mfdef.hより抜粋）
-// - Postfix/Sendmail互換のMilterプロトコルコマンドを列挙
-// - 主要なコマンド種別（Abort, Accept, AddHeader, ...）を網羅
-// - as_str/as_str_eohで用途名を取得可能
+// MTAから受信するコマンドだけを定義する。応答コードと混在させない。
 // =========================
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilterCommand {
-    Abort = 0x41,     // SMFIC_ABORT ('A'): セッション中断
-    Accept = 0x61,    // SMFIC_ACCEPT ('a'): メール受理
-    AddHeader = 0x68, // SMFIC_ADDHEADER ('h'): ヘッダ追加
-    // AddRcpt = 0x61,    // SMFIC_ADDRCPT ('a', Acceptと重複): 宛先追加
-    Body = 0x42,         // SMFIC_BODY ('B'): 本文受信
-    Connect = 0x43,      // SMFIC_CONNECT ('C'): 接続情報
-    Data = 0x44,         // SMFIC_DATA ('D'): DATAコマンド
-    DeleteHeader = 0x64, // SMFIC_DELHEADER ('d'): ヘッダ削除
-    DeleteRcpt = 0x72,   // SMFIC_DELRCPT ('r'): 宛先削除
-    Eoh = 0x45,          // SMFIC_EOH ('E'): ヘッダ終了、もしくは SMFIC_BODYEOB ('E'): ボディ終了
-    Eom = 0x4d,          // SMFIC_EOM ('M'): メール終了
-    Header = 0x4c,       // SMFIC_HEADER ('L'): ヘッダ受信
-    HeLO = 0x48,         // SMFIC_HELO ('H'): HELO受信
-    // Macro = 0x4d,      // SMFIC_MACRO ('M', EOMと重複): マクロ情報
-    OptNeg = 0x4f, // SMFIC_OPTNEG ('O'): オプション交渉　Postfixからの最初の接続でこれがくる
-    Quit = 0x51,   // SMFIC_QUIT ('Q'): セッション終了
-    Rcpt = 0x52,   // SMFIC_RCPT ('R'): 宛先受信
+    Abort = 0x41,   // SMFIC_ABORT ('A'): 処理中メールを中断
+    Body = 0x42,    // SMFIC_BODY ('B'): 本文受信
+    Connect = 0x43, // SMFIC_CONNECT ('C'): 接続情報
+    Macro = 0x44,   // SMFIC_MACRO ('D'): マクロ情報
+    Data = 0x54,    // SMFIC_DATA ('T'): DATAコマンド
+    Eoh = 0x4e,     // SMFIC_EOH ('N'): ヘッダ終了
+    BodyEob = 0x45, // SMFIC_BODYEOB ('E'): メール終了
+    Mail = 0x4d,    // SMFIC_MAIL ('M'): MAIL FROM
+    Header = 0x4c,  // SMFIC_HEADER ('L'): ヘッダ受信
+    HeLO = 0x48,    // SMFIC_HELO ('H'): HELO受信
+    OptNeg = 0x4f,  // SMFIC_OPTNEG ('O'): オプション交渉　Postfixからの最初の接続でこれがくる
+    Quit = 0x51,    // SMFIC_QUIT ('Q'): セッション終了
+    Rcpt = 0x52,    // SMFIC_RCPT ('R'): 宛先受信
+    Unknown = 0x55, // SMFIC_UNKNOWN ('U'): 未知のSMTPコマンドの通知
 }
 
 impl MilterCommand {
-    /// EOH(0x45)を文脈に応じてSMFIC_EOHまたはSMFIC_BODYEOBとして返す補助関数
-    /// is_body_eob=trueならBODYEOB、falseならEOHとして用途名を返す
-    pub fn as_str_eoh(&self, is_body_eob: bool) -> &'static str {
-        match (self, is_body_eob) {
-            (MilterCommand::Eoh, true) => "SMFIC_BODYEOB",
-            (MilterCommand::Eom, false) => "SMFIC_EOH",
-            _ => self.as_str(),
+    /// NRは途中イベントだけに適用する。BODYEOB・MACRO・ABORTには流用しない。
+    pub fn no_reply_flag(self) -> Option<u32> {
+        match self {
+            Self::Connect => Some(0x001000),
+            Self::HeLO => Some(0x002000),
+            Self::Mail => Some(0x004000),
+            Self::Rcpt => Some(0x008000),
+            Self::Data => Some(0x010000),
+            Self::Unknown => Some(0x020000),
+            Self::Eoh => Some(0x040000),
+            Self::Header => Some(0x000080),
+            Self::Body => Some(0x080000),
+            _ => None,
         }
     }
     /// MilterCommandをコマンド名文字列（用途名）に変換
@@ -136,22 +136,19 @@ impl MilterCommand {
     pub fn as_str(&self) -> &'static str {
         match self {
             MilterCommand::Abort => "SMFIC_ABORT",
-            MilterCommand::Accept => "SMFIC_ACCEPT",
-            MilterCommand::AddHeader => "SMFIC_ADDHEADER",
-            // MilterCommand::AddRcpt => "SMFIC_ADDRCPT", // Acceptと重複
             MilterCommand::Body => "SMFIC_BODY",
             MilterCommand::Connect => "SMFIC_CONNECT",
             MilterCommand::Data => "SMFIC_DATA",
-            MilterCommand::DeleteHeader => "SMFIC_DELHEADER",
-            MilterCommand::DeleteRcpt => "SMFIC_DELRCPT",
+            MilterCommand::Macro => "SMFIC_MACRO",
             MilterCommand::Eoh => "SMFIC_EOH",
-            MilterCommand::Eom => "SMFIC_EOM",
+            MilterCommand::BodyEob => "SMFIC_BODYEOB",
+            MilterCommand::Mail => "SMFIC_MAIL",
             MilterCommand::Header => "SMFIC_HEADER",
             MilterCommand::HeLO => "SMFIC_HELO",
-            // MilterCommand::Macro => "SMFIC_MACRO", // EOMと重複
             MilterCommand::OptNeg => "SMFIC_OPTNEG",
             MilterCommand::Quit => "SMFIC_QUIT",
             MilterCommand::Rcpt => "SMFIC_RCPT",
+            MilterCommand::Unknown => "SMFIC_UNKNOWN",
         }
     }
     /// 1バイト値からMilterCommandへ変換（Postfix/Sendmail互換）
@@ -159,20 +156,19 @@ impl MilterCommand {
     pub fn from_u8(val: u8) -> Option<Self> {
         match val {
             b'A' => Some(MilterCommand::Abort),
-            b'a' => Some(MilterCommand::Accept), // AddRcptはAcceptと重複
-            b'h' => Some(MilterCommand::AddHeader),
             b'B' => Some(MilterCommand::Body),
             b'C' => Some(MilterCommand::Connect),
-            b'D' => Some(MilterCommand::Data),
-            b'd' => Some(MilterCommand::DeleteHeader),
-            b'r' => Some(MilterCommand::DeleteRcpt),
-            b'E' => Some(MilterCommand::Eoh),
-            b'M' => Some(MilterCommand::Eom), // MacroはEOMと重複
+            b'D' => Some(MilterCommand::Macro),
+            b'T' => Some(MilterCommand::Data),
+            b'N' => Some(MilterCommand::Eoh),
+            b'E' => Some(MilterCommand::BodyEob),
+            b'M' => Some(MilterCommand::Mail),
             b'L' => Some(MilterCommand::Header),
             b'H' => Some(MilterCommand::HeLO),
             b'O' => Some(MilterCommand::OptNeg),
             b'Q' => Some(MilterCommand::Quit),
             b'R' => Some(MilterCommand::Rcpt),
+            b'U' => Some(MilterCommand::Unknown),
             _ => None,
         }
     }
