@@ -357,7 +357,10 @@ pub fn decode_macros(
     };
     // 空の値も保持し、次のマクロ名を値と誤認しない。
     let parts: Vec<&[u8]> = fields.split(|b| *b == 0).collect();
-    if parts.len() % 2 != 0 || parts.chunks_exact(2).any(|pair| pair[0].is_empty()) {
+    if parts
+        .chunks(2)
+        .any(|pair| pair.len() != 2 || pair[0].is_empty())
+    {
         crate::printdaytimeln!(
             LOG_INFO,
             "[parser] MACRO解析失敗: reason=名前と値の組が不完全"
