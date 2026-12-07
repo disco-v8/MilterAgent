@@ -11,6 +11,9 @@ use tokio::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const QUIET_TIMEOUT: Duration = Duration::from_millis(30);
 
+#[path = "client_ai_tests.rs"]
+mod ai_tests;
+
 fn test_config(rules: &[(&str, &str, bool, &str)]) -> Config {
     Config {
         address: "127.0.0.1:0".to_string(),
@@ -34,6 +37,8 @@ fn test_config(rules: &[(&str, &str, bool, &str)]) -> Config {
             )]
         },
         remote_ip_target: 2,
+        ai_filters: Vec::new(),
+        ai: crate::ai::AiConfig::default(),
         add_subject_prefix: 3,
         warn_subject_prefix: "[WARN]".to_string(),
         reject_subject_prefix: "[REJECT]".to_string(),
@@ -53,12 +58,22 @@ struct Session {
 
 impl Session {
     async fn open(config: Config, actions: u32, protocol: u32) -> Self {
+        let service = AiService::new(config.ai.max_concurrent_requests.unwrap_or(2));
+        Self::open_with_service(config, actions, protocol, service).await
+    }
+
+    async fn open_with_service(
+        config: Config,
+        actions: u32,
+        protocol: u32,
+        ai_service: Arc<AiService>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, rx) = broadcast::channel(1);
         let handler = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            handle_client(stream, rx, Arc::new(RwLock::new(config))).await;
+            handle_client(stream, rx, Arc::new(RwLock::new(config)), ai_service).await;
         });
         let stream = TcpStream::connect(address).await.unwrap();
         let mut session = Self {
@@ -398,12 +413,15 @@ async fn parser_failure_gets_one_uninspected_accept() {
     let (mut server, _) = accepted.unwrap();
     let mut config = test_config(&[("header_subject", ".*", false, "REJECT")]);
     config.spamhaus_report = true;
+    let (_shutdown, mut shutdown_rx) = broadcast::channel(1);
     finish_mail(
         &mut server,
         "test",
         &config,
         0x1ff,
         Err(UninspectedReason::ParseFailure),
+        &AiService::new(2),
+        &mut shutdown_rx,
     )
     .await
     .unwrap();
@@ -432,10 +450,19 @@ async fn response_write_failure_is_propagated_before_reporting() {
         &std::collections::HashMap::new(),
         2,
     );
+    let (_shutdown, mut shutdown_rx) = broadcast::channel(1);
     assert!(
-        finish_mail(&mut server, "test", &config, 0x1ff, parsed)
-            .await
-            .is_err()
+        finish_mail(
+            &mut server,
+            "test",
+            &config,
+            0x1ff,
+            parsed,
+            &AiService::new(2),
+            &mut shutdown_rx
+        )
+        .await
+        .is_err()
     );
 }
 

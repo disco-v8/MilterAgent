@@ -90,6 +90,7 @@ fn contains_bidi_controls(s: &str) -> bool {
 /// パース済みメール情報の構造体
 #[derive(Debug, Clone)]
 pub struct ParsedMail {
+    pub ai_input: Option<String>,
     pub decode_remote_host: String,
     pub decode_remote_ip: String,
     pub decode_from: String,
@@ -168,6 +169,22 @@ pub fn parse_mail(
     macro_fields: &HashMap<String, String>,
     remote_ip_target: u8, // 0=外部のみ(ループバック拒否), 1=内部のみ(ループバックのみ許可), 2=全て許可
 ) -> Result<ParsedMail, UninspectedReason> {
+    parse_mail_with_ai(
+        header_fields,
+        body_field,
+        macro_fields,
+        remote_ip_target,
+        None,
+    )
+}
+
+pub fn parse_mail_with_ai(
+    header_fields: &HashMap<String, Vec<String>>,
+    body_field: &[u8],
+    macro_fields: &HashMap<String, String>,
+    remote_ip_target: u8,
+    ai_max_bytes: Option<usize>,
+) -> Result<ParsedMail, UninspectedReason> {
     // ヘッダはASCII主体だが本文は8bitのまま来るため、メール全体は最後まで生バイトで組み立てる。
     let mut mail_bytes = Vec::new(); // メール全体のバイト列構築用バッファ
 
@@ -191,15 +208,38 @@ pub fn parse_mail(
         "[parser] --- BODYEOB時のメール全体、ここまで ---"
     );
 
-    parse_mail_bytes(&mail_bytes, header_fields, macro_fields, remote_ip_target)
+    parse_mail_bytes_with_ai(
+        &mail_bytes,
+        header_fields,
+        macro_fields,
+        remote_ip_target,
+        ai_max_bytes,
+    )
 }
 
 // 組み立て・正規化は変えず、パーサーが結果を返さない経路も単独で検証する。
+#[cfg(test)]
 fn parse_mail_bytes(
     mail_bytes: &[u8],
     header_fields: &HashMap<String, Vec<String>>,
     macro_fields: &HashMap<String, String>,
     remote_ip_target: u8,
+) -> Result<ParsedMail, UninspectedReason> {
+    parse_mail_bytes_with_ai(
+        mail_bytes,
+        header_fields,
+        macro_fields,
+        remote_ip_target,
+        None,
+    )
+}
+
+fn parse_mail_bytes_with_ai(
+    mail_bytes: &[u8],
+    header_fields: &HashMap<String, Vec<String>>,
+    macro_fields: &HashMap<String, String>,
+    remote_ip_target: u8,
+    ai_max_bytes: Option<usize>,
 ) -> Result<ParsedMail, UninspectedReason> {
     // mail-parserでメール全体をパース（バイト配列として処理）
     let parser = MessageParser::default(); // パーサーインスタンス生成（デフォルト設定）
@@ -285,6 +325,15 @@ fn parse_mail_bytes(
         }
 
         // 基本情報の出力1
+        let ai_input = ai_max_bytes.and_then(|limit| {
+            match crate::ai_input::build_mail_input(&msg, header_fields, limit) {
+                Ok(input) => Some(input),
+                Err(error) => {
+                    crate::printdaytimeln!(LOG_INFO, "[ai] input failed reason={}", error);
+                    None
+                }
+            }
+        });
         crate::printdaytimeln!(LOG_INFO, "[parser] remote_host: {}", remote_host);
         crate::printdaytimeln!(LOG_INFO, "[parser] remote_ip: {}", remote_ip);
 
@@ -558,6 +607,7 @@ fn parse_mail_bytes(
 
         // パース結果の構造体を構築して返却
         return Ok(ParsedMail {
+            ai_input,
             decode_remote_host: remote_host,
             decode_remote_ip: remote_ip,
             decode_from: from,

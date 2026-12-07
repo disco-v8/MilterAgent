@@ -65,3 +65,32 @@ Spamhaus_report no
 # Load filter definitions and additional configuration fragments from here.
 # =============================================================================
 include /etc/MilterAgent.d/
+
+# =============================================================================
+# Optional AI classification (OpenAI or Gemini Chat Completions)
+# Enable only after reviewing external data handling and provider billing limits.
+# Provider/model/credential/prompt must be explicitly specified when enabled.
+# Credentials are references, never literal tokens. Protect credential files.
+# =============================================================================
+AI_enabled no
+# AI_provider openai
+# AI_model your-chat-compatible-model
+# AI_credential file:/etc/milteragent-ai.key
+# AI_credential env:MILTERAGENT_AI_KEY
+# AI_prompt_file /etc/MilterAgent.ai.prompt.txt
+# AI_provider gemini
+# AI_model your-gemini-model
+
+# Total milliseconds: admission wait, request construction, network and validation.
+# Zero is invalid. Increase only within the MTA's content-response deadline.
+AI_timeout_ms 10000
+# 0 = unlimited, 1 = serial, N = at most N concurrent local AI requests.
+# Waiting requests have no independent count cap; manage MTA connections externally.
+AI_max_concurrent_requests 2
+# Only 16,32,64,128,256; compact mail JSON bytes including generated notices.
+# Prompt and outer HTTP JSON are excluded. Oversized mail evidence is truncated.
+AI_max_text_kib 64
+
+# Put ordinary guards before AI when possible. Do not copy this as an active
+# all-mail rule unless the throughput, privacy and cost implications are intended.
+# filter[ai_spam] = header_from:customer@example\.com:AND, ai_said:^(spam|warn)$:WARN

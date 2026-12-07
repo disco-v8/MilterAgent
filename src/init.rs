@@ -28,6 +28,10 @@ pub struct FilterRule {
     pub action: String, // マッチ時の実行アクション（REJECT/DROP/WARN/ACCEPT）
 }
 
+#[cfg(test)]
+#[path = "init_tests.rs"]
+mod tests;
+
 // メイン設定構造体
 // 設定ファイルから読み込んだ全ての設定項目を保持
 #[derive(Debug, Clone)]
@@ -38,11 +42,13 @@ pub struct Config {
     pub log_file: Option<String>, // ログ出力先ファイルパス（None時は標準出力）
     pub log_level: u8,            // ログ詳細度（0=info, 2=trace, 8=debug）
     pub filters: Vec<(String, Vec<FilterRule>)>, // フィルター定義リスト（名前とルールセット）
-    pub remote_ip_target: u8,     // RemoteIP_Target: 0=外部のみ,1=内部のみ,2=全て
+    pub ai_filters: Vec<(String, Vec<FilterRule>)>,
+    pub ai: crate::ai::AiConfig,
+    pub remote_ip_target: u8, // RemoteIP_Target: 0=外部のみ,1=内部のみ,2=全て
     pub add_subject_prefix: u8, // Subjectプレフィックス制御: 0=無効,1=WARNのみ,2=REJECTのみ,3=両方
     pub warn_subject_prefix: String, // WARN判定時に付与するSubjectプレフィックス
     pub reject_subject_prefix: String, // REJECT判定時に付与するSubjectプレフィックス
-    pub spamhaus_report: bool,  // Spamhaus情報をログ出力するかのフラグ
+    pub spamhaus_report: bool, // Spamhaus情報をログ出力するかのフラグ
     pub spamhaus_api_token: Option<String>, // Spamhaus API認証用トークン
     pub spamhaus_api_url: Option<String>, // Spamhaus API接続先エンドポイント
     pub spamhaus_safe_addresses: Vec<String>, // Spamhaus通知除外IPアドレス/ネットワーク
@@ -82,14 +88,15 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
         log_file: Option<String>,                // ログファイル出力先
         log_level: u8,                           // ログ詳細度設定
         filters: Vec<(String, Vec<FilterRule>)>, // フィルタールール群
-        remote_ip_target: u8,                    // RemoteIP_Target: 0=外部のみ,1=内部のみ,2=全て
-        add_subject_prefix: u8,                  // Subjectプレフィックス制御モード
-        warn_subject_prefix: String,             // WARN判定時に使うプレフィックス文字列
-        reject_subject_prefix: String,           // REJECT判定時に使うプレフィックス文字列
-        spamhaus_report: bool,                   // Spamhaus連携フラグ
-        spamhaus_api_token: Option<String>,      // API認証トークン
-        spamhaus_api_url: Option<String>,        // API接続先URL
-        spamhaus_safe_addresses: Vec<String>,    // Spamhaus通知除外IPアドレス/ネットワーク
+        ai: crate::ai::AiOptions,
+        remote_ip_target: u8,   // RemoteIP_Target: 0=外部のみ,1=内部のみ,2=全て
+        add_subject_prefix: u8, // Subjectプレフィックス制御モード
+        warn_subject_prefix: String, // WARN判定時に使うプレフィックス文字列
+        reject_subject_prefix: String, // REJECT判定時に使うプレフィックス文字列
+        spamhaus_report: bool,  // Spamhaus連携フラグ
+        spamhaus_api_token: Option<String>, // API認証トークン
+        spamhaus_api_url: Option<String>, // API接続先URL
+        spamhaus_safe_addresses: Vec<String>, // Spamhaus通知除外IPアドレス/ネットワーク
     }
 
     // 設定テキスト行単位解析関数
@@ -119,7 +126,10 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
 
         // 設定項目キーのリスト（複数行検出用）
         fn is_config_key(line: &str) -> bool {
-            line.starts_with("Listen")
+            crate::ai::CONFIG_KEYS
+                .iter()
+                .any(|key| line.starts_with(key))
+                || line.starts_with("Listen")
                 || line.starts_with("Client_timeout")
                 || line.starts_with("Log_file")
                 || line.starts_with("Log_level")
@@ -184,6 +194,10 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
             // 空行とコメント行（#で始まる行）をスキップ
             if line.is_empty() || line.starts_with('#') {
                 continue;
+            } else if crate::ai::CONFIG_KEYS.contains(&line.split_whitespace().next().unwrap_or(""))
+            {
+                let (key, value) = split_key_value(line).unwrap_or((line, ""));
+                values.ai.set(key, value);
             }
             // Listen設定 - Milterサーバーの待受ソケット設定
             else if line.starts_with("Listen") {
@@ -372,9 +386,16 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
                         rule_list
                     );
                     let mut rules = Vec::new();
+                    // Detect the key before compilation so an invalid AI rule cannot disappear.
+                    let has_ai = rule_list.iter().any(|rule| {
+                        rule.split(':')
+                            .next()
+                            .is_some_and(|key| key.trim().trim_matches('"') == "ai_said")
+                    });
+                    let mut invalid_ai = None;
 
                     // 各判定条件を個別にパース
-                    for rule in rule_list {
+                    for (rule_index, rule) in rule_list.into_iter().enumerate() {
                         // ルール定義文字列を「:」(ただしエスケープ除外)で分割する正規表現を生成
                         let re = Regex::new(r"(?<!\\):").unwrap();
                         // 分割結果（parts）は [キー, パターン, アクション] の3要素になる想定
@@ -404,6 +425,22 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
                             };
                             // パターン文字列の前後の"を除去
                             let pattern = pattern_raw.trim().trim_matches('"');
+                            let parsed_action = parts[2].trim().trim_matches('"');
+                            if has_ai && (key.is_empty() || pattern.is_empty()) {
+                                invalid_ai.get_or_insert((rule_index, "missing key or regex"));
+                            }
+                            // The existing Milter dispatcher requires uppercase final actions.
+                            // Keep legacy non-AI validation untouched, but reject unusable AI definitions.
+                            if has_ai
+                                && !["AND", "OR"]
+                                    .contains(&parsed_action.to_ascii_uppercase().as_str())
+                                && !["REJECT", "DROP", "WARN", "ACCEPT"].contains(&parsed_action)
+                            {
+                                invalid_ai.get_or_insert((
+                                    rule_index,
+                                    "invalid action; final actions must be uppercase",
+                                ));
+                            }
                             // 正規表現パターンをコンパイル（失敗時は無視）
                             if let Ok(regex) = Regex::new(pattern) {
                                 // parts[2]: 実行アクション（REJECT/DROP/WARN/ACCEPT等）
@@ -415,7 +452,11 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
                                     negate,               // 否定条件フラグ（!で指定時はtrue）
                                     action: action.to_string(), // マッチ時の実行アクション（REJECT/DROP/WARN/ACCEPT/AND/OR等）
                                 });
+                            } else if has_ai {
+                                invalid_ai.get_or_insert((rule_index, "regex compilation failed"));
                             }
+                        } else if has_ai {
+                            invalid_ai.get_or_insert((rule_index, "expected key:regex:action"));
                         }
                     }
                     // フィルタールールの有効性検証
@@ -430,7 +471,17 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
                         .unwrap_or(false);
 
                     // 有効なフィルターのみシステムに登録
-                    if is_valid {
+                    if has_ai && (invalid_ai.is_some() || !is_valid) {
+                        let (index, reason) =
+                            invalid_ai.unwrap_or((rules.len(), "missing final action"));
+                        crate::printdaytimeln!(
+                            LOG_INFO,
+                            "[init] AI filter[{}] rejected rule={} reason={}",
+                            name,
+                            index,
+                            reason
+                        );
+                    } else if is_valid {
                         values.filters.push((name.to_string(), rules));
                     } else {
                         crate::printdaytimeln!(
@@ -535,6 +586,7 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
         log_file: None,        // デフォルトは標準出力
         log_level: 0,          // デフォルトはinfoレベル
         filters: Vec::new(),
+        ai: crate::ai::AiOptions::default(),
         remote_ip_target: 0,                        // デフォルトは0（外部のみ）
         add_subject_prefix: 0,                      // デフォルトはSubject変更なし
         warn_subject_prefix: "[WARN] ".to_string(), // WARN時の既定プレフィックス
@@ -547,6 +599,21 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
 
     // 設定ファイル内容の解析実行
     parse_config_text(&text, &mut values);
+    let (ai_filters, filters): (Vec<_>, Vec<_>) = values
+        .filters
+        .into_iter()
+        .partition(|(_, rules)| rules.iter().any(|rule| rule.key == "ai_said"));
+    values.filters = filters;
+    for (name, rules) in &ai_filters {
+        if rules.first().is_some_and(|rule| rule.key == "ai_said") {
+            crate::printdaytimeln!(
+                LOG_INFO,
+                "[init] AI filter[{}] warning reason=no pre-AI guard; API cost/throughput may increase unless stage 1 decides",
+                name
+            );
+        }
+    }
+    let ai = values.ai.finish();
 
     // フィルター内容をデバッグ出力
     crate::printdaytimeln!(
@@ -576,6 +643,8 @@ pub fn load_config<P: AsRef<std::path::Path>>(path: P) -> Config {
         log_file: values.log_file,
         log_level: values.log_level,
         filters: values.filters,
+        ai_filters,
+        ai,
         add_subject_prefix: values.add_subject_prefix,
         warn_subject_prefix: values.warn_subject_prefix,
         reject_subject_prefix: values.reject_subject_prefix,

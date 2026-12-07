@@ -32,6 +32,7 @@ use crate::{
     },
 }; // Milterコマンド種別定義・判定 // 各Milterコマンドの分解・応答処理
 
+use crate::ai::{AiFailure, AiResult, AiService};
 use crate::filter::filter_check;
 use crate::init::Config;
 use crate::parse::{ParsedMail, UninspectedReason, parse_mail};
@@ -52,6 +53,7 @@ pub async fn handle_client(
     mut stream: TcpStream,                    // クライアントTCPストリーム
     mut shutdown_rx: broadcast::Receiver<()>, // サーバーからのシャットダウン通知受信
     config: Arc<RwLock<Config>>,              // サーバー設定
+    ai_service: Arc<AiService>,
 ) {
     // クライアントのIP:Portアドレス取得（接続元識別用）
     let peer_addr = match stream.peer_addr() {
@@ -271,18 +273,53 @@ pub async fn handle_client(
                 MilterCommand::BodyEob => {
                     let mut macro_fields = connection_macros.clone();
                     macro_fields.extend(mail_macros.clone());
-                    let parsed = parse_mail(
-                        &header_fields,
-                        &body_field,
-                        &macro_fields,
-                        config_val.remote_ip_target,
-                    );
+                    let parsed = if let Some(settings) = config_val
+                        .ai
+                        .settings
+                        .as_ref()
+                        .filter(|_| !config_val.ai_filters.is_empty())
+                    {
+                        let headers = std::mem::take(&mut header_fields);
+                        let body = std::mem::take(&mut body_field);
+                        let target = config_val.remote_ip_target;
+                        let limit = settings.max_text_bytes;
+                        match tokio::task::spawn_blocking(move || {
+                            crate::parse::parse_mail_with_ai(
+                                &headers,
+                                &body,
+                                &macro_fields,
+                                target,
+                                Some(limit),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(parsed) => parsed,
+                            Err(error) => {
+                                crate::printdaytimeln!(
+                                    LOG_INFO,
+                                    "[client] connection ended reason=AI MIME worker failed: {}",
+                                    error
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        parse_mail(
+                            &header_fields,
+                            &body_field,
+                            &macro_fields,
+                            config_val.remote_ip_target,
+                        )
+                    };
                     let result = finish_mail(
                         &mut stream,
                         &peer_addr,
                         &config_val,
                         options.actions,
                         parsed,
+                        &ai_service,
+                        &mut shutdown_rx,
                     )
                     .await;
                     header_fields.clear();
@@ -331,8 +368,14 @@ async fn finish_mail(
     config: &Config,
     negotiated_actions: u32,
     parsed: Result<ParsedMail, UninspectedReason>,
+    ai_service: &Arc<AiService>,
+    shutdown: &mut broadcast::Receiver<()>,
 ) -> io::Result<()> {
-    let parsed_mail = match parsed {
+    // The AI parser introduces an await before this branch, including uninspected results.
+    if !config.ai_filters.is_empty() {
+        check_shutdown(shutdown)?;
+    }
+    let mut parsed_mail = match parsed {
         Ok(mail) => mail,
         Err(reason) => {
             crate::printdaytimeln!(
@@ -352,8 +395,39 @@ async fn finish_mail(
             .await;
         }
     };
+    let ai_input = parsed_mail.ai_input.take();
     let mail_values = parsed_mail.into_hash_map();
-    let filter_result = filter_check(&mail_values, config);
+    let filter_result = if config.ai_filters.is_empty() {
+        filter_check(&mail_values, config)
+    } else {
+        let values = mail_values.clone();
+        let snapshot = config.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            crate::filter::StagedFilters::prepare(&values, snapshot)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        check_shutdown(shutdown)?;
+        let result = if staged.result.is_none() && !staged.pending.is_empty() {
+            match (&config.ai.settings, ai_input.as_deref()) {
+                (Some(settings), Some(input)) => {
+                    ai_service.classify(settings, input, shutdown).await?
+                }
+                (Some(_), None) => AiResult::Unavailable(AiFailure::MissingInput),
+                (None, _) => AiResult::Unavailable(config.ai.unavailable),
+            }
+        } else {
+            AiResult::Unavailable(AiFailure::Disabled)
+        };
+        if staged.result.is_none() && !staged.pending.is_empty() {
+            crate::printdaytimeln!(LOG_INFO, "[ai] result={:?}", result);
+        }
+        let result = tokio::task::spawn_blocking(move || staged.resume(result))
+            .await
+            .map_err(io::Error::other)??;
+        check_shutdown(shutdown)?;
+        result
+    };
     let Some((action, logname)) = filter_result.as_ref() else {
         crate::printdaytimeln!(LOG_INFO, "[client] 判定失敗: reason=フィルター結果なし");
         return Err(io::Error::new(
@@ -394,4 +468,14 @@ async fn finish_mail(
         crate::printdaytimeln!(LOG_INFO, "[client] Spamhaus設定エラー: {}", error);
     }
     Ok(())
+}
+
+fn check_shutdown(shutdown: &mut broadcast::Receiver<()>) -> io::Result<()> {
+    match shutdown.try_recv() {
+        Err(broadcast::error::TryRecvError::Empty) => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filter connection shutdown",
+        )),
+    }
 }

@@ -45,12 +45,22 @@ pub fn filter_check(
     _mail_values: &HashMap<String, String>,
     config: &Config,
 ) -> Option<(String, String)> {
+    let normalized_mail_values = normalize_values(_mail_values);
+    check_prepared(&normalized_mail_values, config)
+}
+
+fn normalize_values(values: &HashMap<String, String>) -> HashMap<String, String> {
     // _mail_valuesの値をNFKC正規化したHashMapを作成
-    let normalized_mail_values: HashMap<String, String> = _mail_values
+    values
         .iter()
         .map(|(k, v)| (k.clone(), normalize_mail_value(v)))
-        .collect();
+        .collect()
+}
 
+fn check_prepared(
+    normalized_mail_values: &HashMap<String, String>,
+    config: &Config,
+) -> Option<(String, String)> {
     // フィルター設定をベクタに変換（所有権付きで並列処理用）
     let filters: Vec<(String, Vec<crate::init::FilterRule>)> = config
         .filters
@@ -107,8 +117,17 @@ pub fn filter_check(
                 }
 
                 // 個別フィルターの処理（フィルター名も渡す）
-                let filter_result =
-                    process_single_filter(&mail_values, &rules, &should_stop, &logname);
+                let filter_result = match process_single_filter(
+                    &mail_values,
+                    &rules,
+                    &should_stop,
+                    &logname,
+                    0,
+                    None,
+                ) {
+                    FilterStep::Action(action) => action,
+                    _ => "NONE".to_string(),
+                };
 
                 // NONE以外の結果が出た場合
                 if filter_result != "NONE" {
@@ -180,13 +199,15 @@ fn process_single_filter(
     rules: &[crate::init::FilterRule],
     should_stop: &Arc<AtomicBool>,
     name: &str,
-) -> String {
-    let mut idx = 0;
+    start: usize,
+    ai: Option<crate::ai::AiResult>,
+) -> FilterStep {
+    let mut idx = start;
 
     while idx < rules.len() {
         // 早期終了チェック
         if should_stop.load(Ordering::Relaxed) {
-            return "NONE".to_string();
+            return FilterStep::NoMatch;
         }
 
         let rule = &rules[idx];
@@ -196,7 +217,32 @@ fn process_single_filter(
 
         // 判定方法をキーごとに分岐
         // decode_textは改行ごとに分割して判定
-        let (is_match, matched_str) = if rule.key == "decode_text" {
+        let mut ai_valid = true;
+        let (is_match, matched_str) = if rule.key == "ai_said" {
+            match ai {
+                None => return FilterStep::NeedsAi(idx),
+                Some(crate::ai::AiResult::Unavailable(_)) => {
+                    ai_valid = false;
+                    (false, "")
+                }
+                Some(crate::ai::AiResult::Classified(classification)) => {
+                    let value = classification.as_str();
+                    match rule.regex.is_match(value) {
+                        Ok(matched) => (matched, if matched { value } else { "" }),
+                        Err(_) => {
+                            ai_valid = false;
+                            crate::printdaytimeln!(
+                                crate::init::LOG_INFO,
+                                "[filter] AI condition failed name={} rule={} reason=regex runtime error",
+                                name,
+                                idx
+                            );
+                            (false, "")
+                        }
+                    }
+                }
+            }
+        } else if rule.key == "decode_text" {
             let mut found = false; // 一致フラグ
             let mut matched = ""; // 一致した部分文字列
             for line in value.lines() {
@@ -278,7 +324,7 @@ fn process_single_filter(
         };
 
         // negate指定がある場合は結果を反転
-        let ok = if rule.negate { !is_match } else { is_match };
+        let ok = ai_valid && if rule.negate { !is_match } else { is_match };
 
         // マッチした場合は一致した文字列をログ出力（フィルター名も出力）
         if is_match {
@@ -311,10 +357,10 @@ fn process_single_filter(
                 for j in (0..rules.len()).rev() {
                     let last_action = rules[j].action.to_ascii_uppercase();
                     if last_action != "AND" && last_action != "OR" {
-                        return rules[j].action.clone();
+                        return FilterStep::Action(rules[j].action.clone());
                     }
                 }
-                return "NONE".to_string();
+                return FilterStep::NoMatch;
             } else {
                 idx += 1;
                 continue;
@@ -322,11 +368,158 @@ fn process_single_filter(
         }
         // 最終判定アクション
         else if ok {
-            return rule.action.clone();
+            return FilterStep::Action(rule.action.clone());
         } else {
             break;
         }
     }
 
-    "NONE".to_string()
+    FilterStep::NoMatch
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum FilterStep {
+    Action(String),
+    NoMatch,
+    NeedsAi(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingFilter {
+    pub filter_index: usize,
+    pub rule_index: usize,
+}
+
+pub struct StagedFilters {
+    pub result: Option<(String, String)>,
+    pub pending: Vec<PendingFilter>,
+    values: Arc<HashMap<String, String>>,
+    config: Arc<Config>,
+}
+
+type GroupEvaluation = (Option<(String, String)>, Vec<PendingFilter>);
+
+impl StagedFilters {
+    pub fn prepare(values: &HashMap<String, String>, config: Config) -> std::io::Result<Self> {
+        let values = Arc::new(normalize_values(values));
+        let result = check_prepared(&values, &config);
+        let mut staged = Self {
+            result: result.filter(|(action, _)| action != "NONE"),
+            pending: Vec::new(),
+            values,
+            config: Arc::new(config),
+        };
+        if staged.result.is_none() {
+            let work = (0..staged.config.ai_filters.len())
+                .map(|filter_index| PendingFilter {
+                    filter_index,
+                    rule_index: 0,
+                })
+                .collect::<Vec<_>>();
+            let (result, pending) = staged.run_group(&work, None)?;
+            staged.result = result;
+            staged.pending = pending;
+        }
+        Ok(staged)
+    }
+
+    pub fn resume(mut self, ai: crate::ai::AiResult) -> std::io::Result<Option<(String, String)>> {
+        if self.result.is_none() && !self.pending.is_empty() {
+            self.result = self.run_group(&self.pending, Some(ai))?.0;
+        }
+        Ok(self.result.or_else(|| Some(("NONE".into(), "none".into()))))
+    }
+
+    fn run_group(
+        &self,
+        work: &[PendingFilter],
+        ai: Option<crate::ai::AiResult>,
+    ) -> std::io::Result<GroupEvaluation> {
+        use std::io;
+        if work.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let winner = Arc::new(Mutex::new(None));
+        let mut handles = Vec::new();
+        let mut failure = None;
+        for chunk in work.chunks(work.len().div_ceil(threads)) {
+            let chunk = chunk.to_vec();
+            let values = Arc::clone(&self.values);
+            let config = Arc::clone(&self.config);
+            let stop = Arc::clone(&stop);
+            let winner = Arc::clone(&winner);
+            let handle = thread::Builder::new().name("ma-ai-filter".into()).spawn(
+                move || -> io::Result<Vec<PendingFilter>> {
+                    let mut pending = Vec::new();
+                    for cursor in chunk {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (name, rules) = &config.ai_filters[cursor.filter_index];
+                        match process_single_filter(
+                            &values,
+                            rules,
+                            &stop,
+                            name,
+                            cursor.rule_index,
+                            ai,
+                        ) {
+                            FilterStep::Action(action) if action != "NONE" => {
+                                stop.store(true, Ordering::Relaxed);
+                                let mut result = winner
+                                    .lock()
+                                    .map_err(|_| io::Error::other("AI filter result poisoned"))?;
+                                if result.is_none() {
+                                    *result = Some((action, name.clone()));
+                                }
+                                break;
+                            }
+                            FilterStep::NeedsAi(rule_index) => pending.push(PendingFilter {
+                                rule_index,
+                                ..cursor
+                            }),
+                            _ => {}
+                        }
+                    }
+                    Ok(pending)
+                },
+            );
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        // Join every started worker even after a failure; no detached evaluators may remain.
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(mut cursors)) => pending.append(&mut cursors),
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => failure = Some(io::Error::other("AI filter worker panicked")),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let result = winner
+            .lock()
+            .map_err(|_| io::Error::other("AI filter result poisoned"))?
+            .clone();
+        if result.is_some() {
+            pending.clear();
+        }
+        Ok((result, pending))
+    }
+}
+
+#[cfg(test)]
+#[path = "filter_tests.rs"]
+mod tests;

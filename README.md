@@ -135,6 +135,63 @@ filter[phish_reversal_from] =
 - `Spamhaus_safe_address`: IP addresses or CIDR networks to exclude from Spamhaus reporting (optional, can be specified multiple times)
 - `include`: Include additional configuration directories
 
+### Optional AI classification (Ver.0.5.0)
+
+AI is **disabled by default**. OpenAI and Gemini share non-streaming Chat Completions HTTP.
+Copilot, Responses-specific integration, SDKs and automatic retries/fallbacks are not included.
+
+Filters are partitioned at startup/reload, even when AI is disabled:
+1. Non-AI filters run with the existing maximum-eight-thread competition. Any action, including ACCEPT/WARN, ends evaluation.
+2. AI-containing filters run local conditions in parallel, suspending at the first reached `ai_said`. A local action (including a successful OR) ends evaluation without HTTP.
+3. Only if suspended filters remain is AI queried, at most once per mail. All workers have ended before admission/HTTP waiting. Saved conditions resume in parallel using the same success/failure result.
+
+The existing AND/OR/negation semantics and first-result competition are unchanged; there is no severity or configuration-order priority. A true OR still returns the filter's final action without checking its later conditions. The two stage priorities above are intentional.
+
+```conf
+filter[customer_ai] =
+    header_from:customer@example\.com:AND,
+    ai_said:^(spam|warn)$:WARN
+```
+
+Prefer ordinary guards before AI. AI-only rules, all-mail use, multiple AI conditions and ordinary conditions after AI remain allowed; rules are never reordered. Missing settings, API errors, deadlines, refusals or invalid replies make **each AI condition false, even when negated**. A false OR can still reach a later ordinary condition. Mail headers cannot impersonate the internal AI result.
+Write final actions as uppercase `REJECT/DROP/WARN/ACCEPT`; invalid AI definitions are rejected as a whole with a rule index and reason.
+
+| Setting | Default / contract |
+|---|---|
+| `AI_enabled` | `no`; `yes/no`, `true/false`, `1/0` |
+| `AI_provider` | Explicit `openai` or `gemini` when enabled |
+| `AI_model` | Explicit Chat-compatible model when enabled |
+| `AI_credential` | `env:VARIABLE` or `file:/absolute/path`; no literal key |
+| `AI_timeout_ms` | `10000`, positive milliseconds for admission through response validation |
+| `AI_max_concurrent_requests` | `2`; `0` unlimited, `1` serial, N at most N local AI requests |
+| `AI_max_text_kib` | `64`; only `16/32/64/128/256` |
+| `AI_prompt_file` | Explicit UTF-8 file when enabled, shared per configuration generation |
+
+Omitted defaults and explicitly invalid values differ: invalid AI settings disable AI with a reason log, not a silent substitute. Normal filtering continues. Provider/model are not probed at startup.
+
+OpenAI example:
+```conf
+AI_enabled yes
+AI_provider openai
+AI_model your-chat-compatible-model
+AI_credential file:/etc/milteragent-ai.key
+AI_prompt_file /etc/MilterAgent.ai.prompt.txt
+```
+For Gemini, select `AI_provider gemini`, a compatible Gemini model and that service's credential reference. Endpoints are the providers' standard Chat endpoints; the AI client uses HTTP/1 and no redirects. Model support for system messages and the internal 1024-token output limit must be checked before live use.
+
+The editable [reference prompt](etc/MilterAgent.ai.prompt.txt) is distributed with `etc/`. Its exact text, spaces and newlines are sent separately from mail data, without hidden classification criteria. Missing, empty or unreadable prompts make AI unavailable. Protect credential files with service-only access, keep them out of Git, and never enable body debugging to diagnose AI. File credentials/prompts reload with SIGHUP; changing a parent environment does not change a running process's environment.
+
+Mail evidence is compact inner JSON: all held headers (including duplicate values), unnormalised MIME-decoded plain text and HTML **source**, text attachments and parsed nested-mail scopes, plus attachment attributes. Binary/inline binary, other text subtypes, undecodable attachments and unsupported formats contribute attributes/status only. No archive expansion, OCR, file execution, raw attached-message upload or URL fetching occurs.
+
+The selected capacity measures **all inner JSON bytes**, including framing and generated notices; prompt and outer HTTP JSON are excluded. Oversized evidence is truncated at UTF-8 boundaries, prioritising headers/attributes and sharing remaining space between plain/HTML. Truncation/status metadata is separate from the administrator prompt. Existing received mail and ordinary filter data are not truncated.
+
+Admission waits use the same absolute deadline as network/body/validation; acquisition does not reset it. Increase timeout only within the MTA's content-response allowance. Increase concurrency for throughput only after checking memory and provider limits; `0` removes local concurrency protection. Waiting requests have **no independent count/memory cap**: manage MTA connections externally. AI timeout is not the entire BODYEOB deadline or a hard CPU-preemption guarantee. Reloaded limits preserve active counts and drain naturally after reductions.
+The limit-update mechanism alone does not cancel active requests. SIGHUP also sends the existing connection-shutdown notification, so active and waiting AI operations on those connections are closed; new connections use the reloaded settings.
+
+Increase capacity when useful evidence is repeatedly truncated and the model context/cost permits it; reduce it for lower exposure, token use and memory. Bytes are not tokens, and large prompts/context errors can still make AI unavailable. Rate/token/billing limits belong to the provider, not MilterAgent; budget alerts or hard limits can have enforcement delays.
+
+**Privacy and reliability:** mail evidence leaves your server. Check service contracts, retention and billing before enabling. Administrator prompts change classification; unsuitable prompts may return invalid replies. Only exact lowercase `safe/spam/virus/warn` is accepted—no whitespace trimming or explanation extraction. AI accuracy and prompt-injection resistance are not guaranteed; `virus` is suspicion, not a malware scan. Live API validation remains a separate deployment step.
+
 ## Usage
 
 ### Starting the Server

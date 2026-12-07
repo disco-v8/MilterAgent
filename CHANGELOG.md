@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - Unreleased
+
+### Added
+- Optional OpenAI/Gemini Chat Completions classification through the reserved `ai_said` condition (`safe`, `spam`, `virus`, `warn`), without AI-selected Milter actions.
+- Three-stage parallel evaluation: non-AI filters first, AI filter prechecks without HTTP, then one shared success/failure result and continuation at saved rule positions.
+- Eight AI settings, unmodified administrator prompt files, env/file credential references, strict AI definition validation and configuration-time cost warnings.
+- Process-wide dynamic 0/1/N communication admission and one total deadline covering admission, HTTP and validation; no retries, provider fallback, rate accounting or cross-mail error cache.
+- Compact MIME evidence JSON containing held headers, plain/HTML source, text attachments, parsed nested messages and binary metadata only, with five bounded capacities and truncation notices.
+- Synthetic HTTP, MIME-budget, gate/cancellation and Milter regressions; AI remains disabled by default.
+
+### Changed
+- AI-enabled paths isolate CPU evaluation from asynchronous HTTP while retaining the legacy path for configurations without AI filters.
+- Documented external transmission, administrator-controlled prompts, queue-memory and billing boundaries; live AI testing and publication remain separate approval steps.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed

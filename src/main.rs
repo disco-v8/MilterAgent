@@ -14,6 +14,8 @@
 // - サーバー起動・設定管理・クライアント接続受付・シグナル処理
 // =========================
 
+mod ai;
+mod ai_input;
 mod client; // クライアント受信処理
 mod filter;
 mod init; // 設定ファイル管理
@@ -22,6 +24,8 @@ mod milter; // Milterコマンドごとのデコード・応答処理
 mod milter_command; // Milterコマンド定義
 mod parse; // メールパース・出力処理 // フィルター判定ロジック
 mod spamhaus; // Spamhausレポート処理
+#[cfg(test)]
+mod test_support;
 
 use init::{LOG_INFO, LOG_TRACE, load_config};
 use std::env;
@@ -60,6 +64,14 @@ async fn main() {
     let config_path = Arc::new(config_path);
     // 設定をスレッド安全に共有（Arc+RwLock）
     let config = Arc::new(RwLock::new(load_config(&*config_path)));
+    let ai_service = ai::AiService::new(
+        config
+            .read()
+            .unwrap()
+            .ai
+            .max_concurrent_requests
+            .unwrap_or(2),
+    );
     // グローバルConfigをセット
     logging::set_global_config(Arc::clone(&config));
     // サーバー再起動・終了通知用ブロードキャストチャネル
@@ -72,6 +84,7 @@ async fn main() {
         let config_path = Arc::clone(&config_path); // 設定ファイルパス参照用
         let shutdown_tx_hup = shutdown_tx.clone(); // SIGHUP用
         let shutdown_tx_term = shutdown_tx.clone(); // SIGTERM用
+        let ai_service = Arc::clone(&ai_service);
 
         // SIGHUP受信: 設定ファイル再読込
         tokio::spawn(async move {
@@ -79,6 +92,12 @@ async fn main() {
             while hup.recv().await.is_some() {
                 printdaytimeln!(LOG_INFO, "[main] SIGHUP受信: 設定ファイル再読込");
                 let new_config = load_config(&*config_path); // 新設定読込
+                if let Some(limit) = new_config.ai.max_concurrent_requests
+                    && let Err(error) = ai_service.update_limit(limit)
+                {
+                    printdaytimeln!(LOG_INFO, "[main] AI limit update failed reason={}", error);
+                    continue;
+                }
                 *config.write().unwrap() = new_config; // 設定更新
                 let _ = shutdown_tx_hup.send(()); // 全クライアントへ再起動通知
             }
@@ -143,12 +162,19 @@ async fn main() {
                     printdaytimeln!(LOG_TRACE, "[client] 接続: {}", addr); // クライアント新規接続
                     let shutdown_rx = shutdown_tx.subscribe(); // クライアント用レシーバ
                     let config = Arc::clone(&config);
-                    tokio::spawn(client::handle_client(stream, shutdown_rx, config)); // クライアント処理開始
+                    let ai_service = Arc::clone(&ai_service);
+                    tokio::spawn(client::handle_client(stream, shutdown_rx, config, ai_service)); // クライアント処理開始
                 }
                 _ = shutdown_rx.recv() => {
                     printdaytimeln!(LOG_INFO, "[main] 再起動のためリスナー再バインド\n"); // 再起動通知
                     // 設定再読込
                     let new_config = load_config(&*config_path);
+                    if let Some(limit) = new_config.ai.max_concurrent_requests
+                        && let Err(error) = ai_service.update_limit(limit)
+                    {
+                        printdaytimeln!(LOG_INFO, "[main] AI limit update failed reason={}", error);
+                        continue;
+                    }
                     *config.write().unwrap() = new_config;
                     break; // サーバーループ再開
                 }
