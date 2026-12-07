@@ -435,6 +435,10 @@ Postfix inserts headers into empty SMTP DATA; genuinely header-free/body-free Mi
 
 ## Changelog
 
+### v0.5.0 (2026-12-07) AI Classification
+- Added OpenAI/Gemini classification (`safe`, `spam`, `virus`, `warn`) through the existing filter condition `ai_said`.
+- Added three-stage evaluation that queries AI only when needed and shares one result from at most one request per message, plus eight AI settings; AI is disabled by default.
+
 ### v0.4.1 (2026-12-02) Milter v6 Protocol Corrections
 - Preserved OPTNEG/event omissions while fixing NR handling, header permissions, command identification, empty messages, ABORT state, and single final replies.
 - Added uninspected ACCEPT for excluded/unparseable mail and isolated regressions; filter syntax, parallel evaluation, normalization, and Spamhaus conditions remain unchanged.
