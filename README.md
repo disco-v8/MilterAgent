@@ -158,16 +158,20 @@ Write final actions as uppercase `REJECT/DROP/WARN/ACCEPT`; invalid AI definitio
 
 | Setting | Default / contract |
 |---|---|
-| `AI_enabled` | `no`; `yes/no`, `true/false`, `1/0` |
-| `AI_provider` | Explicit `openai` or `gemini` when enabled |
-| `AI_model` | Explicit Chat-compatible model when enabled |
-| `AI_credential` | `env:VARIABLE` or `file:/absolute/path`; no literal key |
-| `AI_timeout_ms` | `10000`, positive milliseconds for admission through response validation |
-| `AI_max_concurrent_requests` | `2`; `0` unlimited, `1` serial, N at most N local AI requests |
-| `AI_max_text_kib` | `64`; only `16/32/64/128/256` |
-| `AI_prompt_file` | Explicit UTF-8 file when enabled, shared per configuration generation |
+| `AI_enabled` | Optional, default `no`; case-insensitive `yes/no`, `true/false`, `1/0` |
+| `AI_provider` | No default; explicitly select lowercase `openai` or `gemini` when enabled |
+| `AI_model` | No default; explicit non-empty Chat-compatible model when enabled |
+| `AI_credential` | No default; required when enabled, `env:VARIABLE` or `file:/absolute/path`, not a literal key |
+| `AI_prompt_file` | No default; required UTF-8 file when enabled; absolute paths recommended |
+| `AI_timeout_ms` | Optional, default `10000` **milliseconds**, positive integer; `0` is invalid and makes AI unavailable, not an unlimited timeout |
+| `AI_max_concurrent_requests` | Optional, default `2`, non-negative integer; `0` removes the local concurrency limit, `1` is serial, N allows at most N local AI requests |
+| `AI_max_text_kib` | Optional, default `64` **KiB** (1024 bytes each); only `16/32/64/128/256`. `0` and all other values are invalid and make AI unavailable |
 
-Omitted defaults and explicitly invalid values differ: invalid AI settings disable AI with a reason log, not a silent substitute. Normal filtering continues. Provider/model are not probed at startup.
+**Setting precedence:** the last value read for a key wins, including included files. Distributed configurations place the complete AI block **before** `include`, so an included AI configuration can override the defaults. Included directory entries are not sorted: keep the AI service settings in one fragment instead of relying on conflicting files' names or order. No filter conditions or existing non-AI settings are reordered.
+
+**Disabled versus unavailable:** `AI_enabled no` is an administrator-selected disable switch, not a bypass for all validation. Even when disabled, explicitly supplied boolean/numeric values, capacity choices, provider names, empty model/credential/prompt values and credential-reference syntax are checked. Required provider/model/credential/prompt presence and actual credential/prompt reads are performed only when enabled. Unspecified values use the defaults above; explicitly invalid values produce a reason log and make AI unavailable without silently selecting another provider, model or unlimited value. Normal filter processing continues in both cases, including the existing false-AI OR branches. Provider/model availability is not checked by an API request at startup or reload.
+
+Numeric values must be representable by the implementation. Non-numeric or out-of-range values are invalid; timeout values that cannot form a deadline are also invalid. In particular, timeout `0` cannot remove the deadline, while concurrency `0` is a supported unlimited-concurrency choice.
 
 OpenAI example:
 ```conf
@@ -179,13 +183,17 @@ AI_prompt_file /etc/MilterAgent.ai.prompt.txt
 ```
 For Gemini, select `AI_provider gemini`, a compatible Gemini model and that service's credential reference. Endpoints are the providers' standard Chat endpoints; the AI client uses HTTP/1 and no redirects. Model support for system messages and the internal 1024-token output limit must be checked before live use.
 
-The editable [reference prompt](etc/MilterAgent.ai.prompt.txt) is distributed with `etc/`. Its exact text, spaces and newlines are sent separately from mail data, without hidden classification criteria. Missing, empty or unreadable prompts make AI unavailable. Protect credential files with service-only access, keep them out of Git, and never enable body debugging to diagnose AI. File credentials/prompts reload with SIGHUP; changing a parent environment does not change a running process's environment.
+**Credentials:** `env:VARIABLE` reads the running process's environment; `file:/absolute/path` reads a UTF-8 file. Both retrieved values have leading/trailing whitespace removed. Failed references, invalid text/header values or a value that becomes empty make AI unavailable. Credentials are acquired at startup and SIGHUP reload only when enabled, and kept with that configuration snapshot rather than reread per mail. Manage credential-file ownership and permissions for service-only access, keep keys out of Git, and never enable body debugging to diagnose AI. Changing a parent environment or service definition does not change the environment of an already-running process; file references allow rotation on reload.
+
+**Prompts:** the editable [reference prompt](etc/MilterAgent.ai.prompt.txt) is distributed with `etc/`, but is not an automatic fallback. `AI_prompt_file` accepts absolute or relative paths; a relative path is resolved from the **process working directory**, not the configuration file's directory. Use absolute paths in service deployments. At startup/reload, when enabled, missing, unreadable, non-UTF-8, empty or whitespace-only prompts make AI unavailable. A valid file's exact text, including leading/trailing spaces and newlines, is shared within the configuration generation and sent separately from mail data, without hidden classification criteria. Unlike credentials, valid prompt content is not trimmed.
 
 Mail evidence is compact inner JSON: all held headers (including duplicate values), unnormalised MIME-decoded plain text and HTML **source**, text attachments and parsed nested-mail scopes, plus attachment attributes. Binary/inline binary, other text subtypes, undecodable attachments and unsupported formats contribute attributes/status only. No archive expansion, OCR, file execution, raw attached-message upload or URL fetching occurs.
 
 The selected capacity measures **all inner JSON bytes**, including framing and generated notices; prompt and outer HTTP JSON are excluded. Oversized evidence is truncated at UTF-8 boundaries, prioritising headers/attributes and sharing remaining space between plain/HTML. Truncation/status metadata is separate from the administrator prompt. Existing received mail and ordinary filter data are not truncated.
 
-Admission waits use the same absolute deadline as network/body/validation; acquisition does not reset it. Increase timeout only within the MTA's content-response allowance. Increase concurrency for throughput only after checking memory and provider limits; `0` removes local concurrency protection. Waiting requests have **no independent count/memory cap**: manage MTA connections externally. AI timeout is not the entire BODYEOB deadline or a hard CPU-preemption guarantee. Reloaded limits preserve active counts and drain naturally after reductions.
+**Total AI deadline:** `AI_timeout_ms` starts when AI processing begins **after all stage-2 filter workers are joined**. It includes admission waiting, final HTTP request construction, DNS/connection/TLS, request/response processing, body reading and AI-response validation. MIME parsing and stage-1/stage-2 evaluation are excluded. Acquiring a communication slot does not restart the deadline. It is not the entire BODYEOB deadline or a hard CPU-preemption guarantee. Increase it only within the MTA's content-response allowance; the connection phase also has an internal three-second timeout, so increasing the total timeout does not remove that separate connection limit.
+
+Increase concurrency for throughput only after checking memory and provider limits; `0` removes local concurrency protection. Waiting requests have **no independent count/memory cap**: manage MTA connections externally. Reloaded limits preserve active counts and drain naturally after reductions.
 The limit-update mechanism alone does not cancel active requests. SIGHUP also sends the existing connection-shutdown notification, so active and waiting AI operations on those connections are closed; new connections use the reloaded settings.
 
 Increase capacity when useful evidence is repeatedly truncated and the model context/cost permits it; reduce it for lower exposure, token use and memory. Bytes are not tokens, and large prompts/context errors can still make AI unavailable. Rate/token/billing limits belong to the provider, not MilterAgent; budget alerts or hard limits can have enforcement delays.

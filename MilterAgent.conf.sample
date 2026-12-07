@@ -61,36 +61,62 @@ Spamhaus_report no
 # Spamhaus_safe_address 192.168.0.0/16,10.0.0.0/8
 
 # =============================================================================
-# Include directory
-# Load filter definitions and additional configuration fragments from here.
-# =============================================================================
-include /etc/MilterAgent.d/
-
-# =============================================================================
 # Optional AI classification (OpenAI or Gemini Chat Completions)
 # Enable only after reviewing external data handling and provider billing limits.
-# Provider/model/credential/prompt must be explicitly specified when enabled.
-# Credentials are references, never literal tokens. Protect credential files.
+# Later values win for the same setting, including values in included files.
+# This block precedes include so that included AI settings can override it.
+# Invalid settings make AI unavailable with a reason log; normal filtering continues.
+# Disabled AI still validates explicit values/formats but does not read credentials
+# or prompts. Provider/model/credential/prompt are required only when enabled.
 # =============================================================================
+# Default no. Accepts yes/no, true/false or 1/0 (case-insensitive).
 AI_enabled no
+# No default: explicitly select lowercase openai or gemini when enabled.
 # AI_provider openai
+# No default: specify a compatible model; no model is checked at config loading.
 # AI_model your-chat-compatible-model
+# No default: env:VARIABLE or file:/absolute/path, not a literal token.
+# File credentials are UTF-8; both env/file values have surrounding whitespace
+# removed. An empty result or failed reference makes AI unavailable.
+# Read at startup/reload only when enabled. Protect file ownership/permissions;
+# changing a parent environment does not update a running process's environment.
 # AI_credential file:/etc/milteragent-ai.key
 # AI_credential env:MILTERAGENT_AI_KEY
+# No default: required UTF-8 prompt file when enabled. Absolute paths recommended.
+# Relative paths use the process working directory, NOT the configuration directory.
+# Read at startup/reload; unreadable, empty or whitespace-only files make AI
+# unavailable. Valid prompt content, including whitespace, is sent unchanged.
 # AI_prompt_file /etc/MilterAgent.ai.prompt.txt
+# Gemini alternative: select gemini and its compatible model/credential reference.
 # AI_provider gemini
 # AI_model your-gemini-model
 
-# Total milliseconds: admission wait, request construction, network and validation.
-# Zero is invalid. Increase only within the MTA's content-response deadline.
+# Positive integer milliseconds; default 10000. Zero, non-numeric or
+# unrepresentable deadlines are invalid and make AI unavailable.
+# Zero CANNOT disable the timeout. Starts after all stage-2 workers are joined,
+# when AI processing begins: admission wait, final HTTP request construction,
+# connection, request/response, body reading and response validation.
+# Excludes MIME parsing and stages 1/2; admission does not restart the deadline.
+# Increase only within the MTA's content-response deadline.
 AI_timeout_ms 10000
-# 0 = unlimited, 1 = serial, N = at most N concurrent local AI requests.
+# Non-negative integer; default 2. Invalid values make AI unavailable.
+# 0 = no local AI concurrency limit, 1 = serial, N = at most N concurrent requests.
 # Waiting requests have no independent count cap; manage MTA connections externally.
 AI_max_concurrent_requests 2
-# Only 16,32,64,128,256; compact mail JSON bytes including generated notices.
+# KiB (1 KiB = 1024 bytes); default 64. Only 16,32,64,128,256 are accepted.
+# Zero and all other values are invalid and make AI unavailable.
+# Limits the entire compact inner mail JSON, including framing/generated notices.
 # Prompt and outer HTTP JSON are excluded. Oversized mail evidence is truncated.
 AI_max_text_kib 64
 
 # Put ordinary guards before AI when possible. Do not copy this as an active
 # all-mail rule unless the throughput, privacy and cost implications are intended.
 # filter[ai_spam] = header_from:customer@example\.com:AND, ai_said:^(spam|warn)$:WARN
+
+# =============================================================================
+# Include directory
+# Load filter definitions and additional configuration fragments from here.
+# The last value read wins, including values in these files. Directory entries
+# are not sorted; avoid conflicting values in multiple included files.
+# =============================================================================
+include /etc/MilterAgent.d/
