@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-10
+
+### Added
+- `--systemdir=PATH` selects the directory containing the fixed main configuration filename `MilterAgent.conf`, allowing layouts such as `/usr/local/etc/` on FreeBSD without OS-specific directory detection.
+- `--help` prints a brief English usage guide and repository URL, then exits successfully without loading configuration, starting the server, or creating log files.
+- Startup argument and path validation with explicit error reasons, plus unit and real-process regression tests covering help, invalid input, and SIGHUP reloads on Unix.
+
+### Compatibility
+- The Unix default remains `/etc/MilterAgent.conf`; existing non-Unix lookup is unchanged.
+- The existing `-f PATH` option is retained; combining it with `--systemdir` is an error. SIGHUP uses the same configuration path selected at startup.
+- `include` directories are not relocated automatically; administrators must match them to the deployment layout. Other configuration paths and filter behavior remain unchanged.
+- Startup and reload tests passed on Linux; FreeBSD and Windows runtime validation remain separate steps.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

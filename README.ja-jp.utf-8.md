@@ -203,6 +203,46 @@ Geminiは`AI_provider gemini`、対応モデル名、そのサービスの鍵参
 
 ### サーバー起動
 
+Ver.0.5.1で起動時引数 `--systemdir=PATH` と `--help` を追加しました。
+引数未指定時、Unix系では `/etc/MilterAgent.conf` を使用します。
+
+- `-f PATH`：設定ファイルそのものを指定する既存機能です。ファイル名は任意で、
+  相対パス・絶対パスのどちらも指定できます。開発・デバッグ・試験用の設定ファイルを
+  使う場合にも利用できます。
+- `--systemdir=PATH`：設定ファイルそのものではなく、固定名の `MilterAgent.conf` が
+  置かれたディレクトリを絶対パスで指定します。
+
+`-f` と `--systemdir` は併用できません。
+
+設定ファイルの直接指定と、別ディレクトリ指定（FreeBSD向け）の例：
+
+```bash
+milter_agent -f ./test-ai.conf
+milter_agent -f /tmp/MilterAgent-test.conf
+milter_agent --systemdir=/usr/local/etc
+# /usr/local/etc/MilterAgent.conf を読み込みます。末尾の / は省略可能です。
+milter_agent --help
+```
+
+`--help` は簡潔な英語の使用方法とGitHubリポジトリURLを標準出力へ表示し、
+終了コード0で終了します。設定ファイルの読み込み、サーバー起動、
+ソケット待受、ログファイル生成は行いません。
+
+`--systemdir=PATH` 使用時のファイル名は `MilterAgent.conf` 固定です。
+`--systemdir` の空・相対パス、ディレクトリや設定ファイルの不存在、不明な引数は理由を表示して
+起動を中止します。既存の `-f PATH` による設定ファイル直接指定も利用できますが、
+`--systemdir` との同時指定はエラーです。SIGHUPでも起動時に確定した同一パスを
+再読み込みします。OS別のディレクトリ自動判別は追加せず、Unix以外の既存の
+設定ファイル探索動作も変更しません。
+
+**設定内のパスは自動変更されません。** 管理者は `include` の指定を実際の配置先に
+合わせてください（例：`include /usr/local/etc/MilterAgent.d`）。
+相対 `include` の基準は、従来どおりプロセスの作業ディレクトリであり、
+`--systemdir` ではありません。`AI_prompt_file`、`AI_credential`、
+ログ出力先のパス解決仕様も変更しません。
+
+既存のsystemd環境では、以下のように起動します。
+
 ```bash
 systemctl daemon-reload
 systemctl --no-pager status milter_agent
@@ -339,6 +379,17 @@ cargo test --locked
 cargo build --locked
 ```
 
+[src/main_tests.rs](src/main_tests.rs)の起動引数単体試験では、OS別の既定値、
+固定ファイル名、末尾スラッシュ、不正なパス・引数、`-f`互換性、引数競合、
+設定にアクセスしないヘルプを確認します。
+`cargo test --locked --test startup`では実プロセスを起動し、
+ヘルプ入力 → 英語表示・終了コード0・ログ生成やサーバー起動なし、
+不正入力 → 理由表示・終了コード1を検証します。
+Unixでは、指定先の設定変更とSIGHUP送信 → 同一パスの再読み込みを、
+`--systemdir`と`-f`の両方で検証します。一時ディレクトリとループバックの
+動的ポートのみを使い、配置済み設定は利用しません。
+FreeBSD・Windowsでの実行確認は別途必要です。
+
 [src/client_tests.rs](src/client_tests.rs)は実際の接続処理をループバックの動的TCPポートで実行します。OPTNEG応答維持、各NR、空メール、分割・任意バイトのBODY、ABORT・連続メール、REJECT応答同期、マクロ寿命、ヘッダー権限・プレフィックス、既存の複合条件・BiDi判定を検証します。Spamhaus報告条件は合成データと専用ローカルHTTPサーバーだけを使用し、最終応答が報告より先であることも確認します。実APIキーは不要です。
 
 解析試験では、ゼロバイトの直接解析失敗と、空Milterメールに組み立てられるCRLFを区別します。解析失敗結果に対する応答経路は別途TCPで検証し、SMTP入力で解析失敗を再現できたとは記載しません。
@@ -358,6 +409,12 @@ Docker `--network none`、ループバック接続、合成メール、ローカ
 - [serde](https://crates.io/crates/serde): シリアライゼーションフレームワーク
 
 ## 変更履歴
+
+### v0.5.1（2026-12-10）設定ディレクトリ指定とヘルプ
+- `--systemdir=PATH`を追加し、FreeBSDの`/usr/local/etc`等の配置に対応。Unix系の既定値`/etc/`は維持し、OS別のディレクトリ自動判別は追加しません。
+- `--help`で簡潔な英文の使用方法とリポジトリURLを表示。設定読み込み・サーバー起動・ログ生成は行いません。
+- `-f PATH`との互換性を維持（`--systemdir`と同時指定は不可）。SIGHUPでの指定先維持、`include`等のパス解決も維持し、include先は管理者が配置に合わせて変更します。
+- Linuxで起動引数と実プロセスの再読み込みを検証。FreeBSD・Windowsでの実行確認は別途必要です。
 
 ### v0.5.0（2026-12-07）AI判定機能の追加
 - OpenAI/Geminiによる4分類（safe/spam/virus/warn）を既存フィルター条件`ai_said`で利用する機能を追加。

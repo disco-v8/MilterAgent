@@ -204,6 +204,46 @@ Increase capacity when useful evidence is repeatedly truncated and the model con
 
 ### Starting the Server
 
+Ver.0.5.1 adds the startup arguments `--systemdir=PATH` and `--help`.
+Without arguments, Unix systems use `/etc/MilterAgent.conf`.
+
+- `-f PATH` is an existing option that selects the configuration file itself,
+  with an arbitrary filename and a relative or absolute path. It can also be
+  used with development, debugging, or test configurations.
+- `--systemdir=PATH` selects the absolute directory containing the fixed
+  filename `MilterAgent.conf`, rather than a configuration file itself.
+
+`-f` and `--systemdir` cannot be combined.
+
+Examples of direct file selection and an alternate directory (for FreeBSD):
+
+```bash
+milter_agent -f ./test-ai.conf
+milter_agent -f /tmp/MilterAgent-test.conf
+milter_agent --systemdir=/usr/local/etc
+# Reads /usr/local/etc/MilterAgent.conf; a trailing / is optional.
+milter_agent --help
+```
+
+`--help` prints a brief English usage guide and the GitHub repository URL to
+standard output, then exits successfully without reading configuration, starting
+the server, listening on sockets, or creating log files.
+
+The filename `MilterAgent.conf` is fixed with `--systemdir=PATH`. Empty or relative
+`--systemdir` paths, missing directories/files, and unknown arguments cause startup to fail
+with a reason. The existing `-f PATH` option still selects a configuration file
+directly, but cannot be combined with `--systemdir`. SIGHUP reloads the same
+configuration path selected at startup. No OS-specific directory detection is
+added; existing non-Unix configuration lookup remains unchanged.
+
+**Paths inside the configuration are not relocated:** administrators must adjust
+`include` paths to the actual deployment location (for example,
+`include /usr/local/etc/MilterAgent.d`). Relative `include` paths still resolve
+against the process working directory, not `--systemdir`. Path resolution for
+`AI_prompt_file`, `AI_credential`, and log output is also unchanged.
+
+For an existing systemd installation:
+
 ```bash
 systemctl daemon-reload
 systemctl --no-pager status milter_agent
@@ -418,6 +458,16 @@ cargo test --locked
 cargo build --locked
 ```
 
+Startup argument unit tests in [src/main_tests.rs](src/main_tests.rs) cover the
+platform default, fixed filename, trailing slash, invalid paths/arguments,
+`-f` compatibility, conflicts, and help without configuration access.
+Run `cargo test --locked --test startup` for real-process checks: help must exit
+with code 0 and English output without log/server side effects; invalid input
+must exit with code 1 and a reason; on Unix, changing the selected configuration
+and sending SIGHUP must reload it for both `--systemdir` and `-f`. Fixtures use
+temporary directories and ephemeral loopback ports, not installed settings.
+FreeBSD and Windows runtime validation must be performed separately.
+
 The tests in [src/client_tests.rs](src/client_tests.rs) run the real handler on ephemeral loopback TCP ports. They cover unchanged OPTNEG replies, each NR flag, empty messages, split/arbitrary BODY bytes, ABORT and repeated messages, REJECT synchronization, macro lifetimes, header permissions/prefixes, and existing compound/BiDi filters. Synthetic Spamhaus requests go only to a private local HTTP server, also verifying that the Milter final reply precedes reporting; no real API credentials are needed.
 
 Parser tests distinguish a zero-byte raw parse failure from the CRLF assembled for an empty Milter message. The failure-result response path is tested separately over TCP, not claimed as a parser failure reproduced through SMTP.
@@ -434,6 +484,12 @@ Postfix inserts headers into empty SMTP DATA; genuinely header-free/body-free Mi
 - Error handling with descriptive messages
 
 ## Changelog
+
+### v0.5.1 (2026-12-10) Configuration Directory and Help
+- Added `--systemdir=PATH` for layouts such as `/usr/local/etc` on FreeBSD, retaining `/etc/` as the Unix default without OS-specific directory detection.
+- Added `--help` for brief English usage and the repository URL, without configuration loading or server/log side effects.
+- Preserved `-f PATH` (mutually exclusive with `--systemdir`), the selected path on SIGHUP, and existing `include`/other path resolution. Administrators must adjust `include` directories themselves.
+- Validated startup arguments and real-process reloads on Linux; FreeBSD and Windows runtime checks remain separate.
 
 ### v0.5.0 (2026-12-07) AI Classification
 - Added OpenAI/Gemini classification (`safe`, `spam`, `virus`, `warn`) through the existing filter condition `ai_said`.
